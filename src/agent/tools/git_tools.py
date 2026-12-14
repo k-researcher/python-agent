@@ -9,8 +9,14 @@ from typing import Any
 
 from agent.sandbox import SandboxUnavailableError
 from agent.sandbox import prepare as prepare_sandbox
-from agent.security import is_sensitive_path
+from agent.security import is_sensitive_path as sensitive
+from agent.security import restricted_files, restricted_path
 from agent.tools.base import RiskLevel, Tool, ToolContext, ToolError
+
+
+def is_sensitive_path(path: Path) -> bool:
+    return restricted_path(path) if restricted_files.get() else sensitive(path)
+
 
 MAX_COMMAND_OUTPUT = 100_000
 REVISION_PATTERN = re.compile(r"^[A-Za-z0-9._/~^@{}-]{1,100}$")

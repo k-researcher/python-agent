@@ -16,6 +16,7 @@ from starlette.responses import Response
 from agent.api import router, supervisor, websocket_endpoint
 from agent.auth import check_request, has_active_session, host_allowed, issue_login_code, login_url
 from agent.auth_api import router as auth_router
+from agent.autonomy_api import router as autonomy_router
 from agent.config import get_settings
 from agent.database import init_database, session_factory
 from agent.events import broker
@@ -88,6 +89,7 @@ async def browser_auth(request: Request, call_next: RequestResponseEndpoint) -> 
 
 
 app.include_router(auth_router)
+app.include_router(autonomy_router)
 app.include_router(settings_router)
 app.include_router(speech_settings_router)
 app.include_router(skills_router)

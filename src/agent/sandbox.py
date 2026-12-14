@@ -125,6 +125,7 @@ class SandboxPolicy:
     extra_read_paths: tuple[str, ...] = ()  # trusted operator configuration only
     allow_network: bool = False
     runtime_read_paths: tuple[str, ...] = field(default_factory=runtime_paths)
+    project_access: Literal["normal", "read", "approved"] = "normal"
 
 
 @functools.cache
@@ -189,6 +190,7 @@ def profile(
     read_paths: Sequence[str],
     *,
     allow_network: bool = False,
+    project_access: Literal["normal", "read", "approved"] = "normal",
 ) -> str:
     """Return a deny-by-default sandbox-exec profile for one command."""
     # The temporary directory is used exactly as checked: no new path resolution here, so a
@@ -222,6 +224,23 @@ def profile(
         # Later rules win: close user data inside the allowed system trees.
         f"(deny file-read* {_filters('subpath', DENIED_READ_PATHS)})",
     ]
+    if project_access != "normal":
+        if project_access == "read":
+            lines.append(
+                f"(deny file-write* {_filters('subpath', _both_forms([str(project_root)]))})"
+            )
+        lines.extend(
+            [
+                r'(deny file-write* (regex #"/[.][gG][iI][tT](/|$)"))',
+                # Временная папка сеанса может сама находиться в каталоге данных агента.
+                "(deny file-read* file-write* (require-all "
+                f"(require-not (subpath {_quote(str(temp_dir))})) "
+                r'(regex #"/([.]env[^/]*|[.]ssh|[.]aws|[.]gnupg|'
+                r'[.]docker|[.]agents?|[.]codex|[.]claude|storage|data)(/|$)")))',
+                r'(deny file-read* file-write* (regex #"/([^/]*[.](key|pem|p12|pfx)|'
+                r'credentials[.]json|id_rsa|id_ed25519|[.]netrc|[.]npmrc|[.]pypirc)$"))',
+            ]
+        )
     if allow_network:
         lines.append("(allow network*)")
         # Native TLS clients ask this service to verify certificate trust.
@@ -282,7 +301,13 @@ def prepare(
         raise SandboxUnavailableError("The shell sandbox has no directory for temporary files")
     temp_dir = session_temp_dir(policy.temp_root, session_id, project_root)
     read_paths = [*policy.runtime_read_paths, *policy.extra_read_paths]
-    text = profile(project_root, temp_dir, read_paths, allow_network=policy.allow_network)
+    text = profile(
+        project_root,
+        temp_dir,
+        read_paths,
+        allow_network=policy.allow_network,
+        project_access=policy.project_access,
+    )
     # HOME points to the private directory: tools do not read the real user configuration.
     environment = {
         "PATH": trusted_path(read_paths),

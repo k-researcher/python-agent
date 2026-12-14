@@ -919,6 +919,13 @@ async def resolve_approval(
     if session is None:
         raise HTTPException(404, "Approval not found")
     await _engine_access(db, session, request)
+    if session.engine_profile is None and payload.decision == "approve":
+        from agent.autonomy import current_policy
+        from agent.autonomy_api import owner
+
+        rules = await current_policy(db, session)
+        if rules.enabled:
+            await owner(db, request, session.project_id)
     reason = (
         None
         if session.engine_profile is not None

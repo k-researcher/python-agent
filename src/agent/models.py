@@ -117,6 +117,8 @@ class WorkspaceMembership(Base):
 class Project(Base):
     __tablename__ = "projects"
 
+    autonomy: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(200))
     root_path: Mapped[str] = mapped_column(String(4096), unique=True)
@@ -326,6 +328,8 @@ class Message(Base):
 
 class ToolCall(Base):
     __tablename__ = "tool_calls"
+
+    policy_stamp: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     __table_args__ = (Index("ix_tool_calls_session_status", "session_id", "status"),)
 
     id: Mapped[str] = mapped_column(String(200), primary_key=True)

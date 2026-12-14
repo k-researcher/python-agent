@@ -20,6 +20,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import attributes, selectinload
 
+from agent import autonomy
 from agent.checkpoints import load_context_rows
 from agent.config import Settings
 from agent.context_inference import TRANSIENT_KINDS, ContextInference, InferenceResult
@@ -73,6 +74,7 @@ from agent.reasoning import EFFORT_ORDER, ReasoningDecision, decide, lower_effor
 from agent.response_validation import arguments_object
 from agent.run_finish import finish_run
 from agent.sandbox import policy_from_settings
+from agent.security import restricted_files
 from agent.session_budget import check_budget
 from agent.session_budget_store import (
     BudgetExceeded,
@@ -1492,6 +1494,7 @@ class AgentSupervisor:
                     await publish(pending)
                     return
 
+                rules = await autonomy.current_policy(db, session)
                 requires_approval = False
                 truncated = response.finish_reason == "length"
                 # The project root lets a tool prove that a local command stays inside it.
@@ -1510,6 +1513,7 @@ class AgentSupervisor:
                         arguments = {"_invalid_arguments": function.get("arguments")}
 
                     call_id = str(raw_call["id"])
+                    policy = None
                     try:
                         if "_invalid_arguments" in arguments:
                             raise ToolError(
@@ -1519,8 +1523,15 @@ class AgentSupervisor:
                         self._tools.validate(name, session.mode, arguments, model_ids=models.ids())
                         # One decision: the stored risk and the approval must never disagree.
                         risk = self._tools.risk(name, session.mode, arguments, project_root)
-                        confirmation = risk is not RiskLevel.read_only
                         revision = capture_source_revision(self._tools.get(name, session.mode))
+                        policy = autonomy.stamp(
+                            rules, session.project, name, arguments, risk.value, session.id, call_id
+                        )
+                        confirmation = risk is not RiskLevel.read_only
+                        if policy:
+                            if policy["decision"] == "deny":
+                                raise ToolError("Запрещено правилами проекта: " + policy["rule"])
+                            confirmation = policy["decision"] == "ask"
                     except Exception as exc:
                         call = ToolCall(
                             id=call_id,
@@ -1528,6 +1539,7 @@ class AgentSupervisor:
                             name=name,
                             arguments=arguments,
                             risk_level="unavailable",
+                            policy_stamp=policy,
                             status=ToolCallStatus.error.value,
                             result={"success": False, "error": str(exc)},
                         )
@@ -1548,6 +1560,7 @@ class AgentSupervisor:
                         arguments=arguments,
                         risk_level=risk.value,
                         source_revision=revision,
+                        policy_stamp=policy,
                         status=(
                             ToolCallStatus.awaiting_confirmation.value
                             if confirmation
@@ -1712,6 +1725,7 @@ class AgentSupervisor:
         if (
             call.status != ToolCallStatus.pending.value
             or call.approval is not None
+            or call.policy_stamp is not None
             or call.source_revision is not None
         ):
             return False
@@ -1752,6 +1766,7 @@ class AgentSupervisor:
             tools: dict[str, Tool] = {}
             for call in claimed:
                 try:
+                    await autonomy.recheck(db, session, call)
                     tool = self._tools.get(call.name, session.mode)
                     if capture_source_revision(tool) is not None:
                         raise ToolError("Source-backed tools require sequential execution")
@@ -1872,6 +1887,11 @@ class AgentSupervisor:
         await self._check_tool_budget(db, session.id)
         if not await self._claim_tool_call(db, call):
             return False
+        try:
+            active = await autonomy.recheck(db, session, call)
+        except (ValueError, OSError, RuntimeError, ToolError) as exc:
+            await self._store_tool_result(db, session, call, {"success": False, "error": str(exc)})
+            return True
         if call.name == "message_to_session":
             return await self._execute_message_call(db, session, call)
         try:
@@ -1879,6 +1899,11 @@ class AgentSupervisor:
             if not await self._source_execution_ready(db, session, call, tool):
                 return False
             context = self._tool_context(session)
+            if active:
+                context = autonomy.limit_context(context, call)
+                context = replace(
+                    context, test_image=self.settings.autonomy_test_images.get(session.project_id)
+                )
             if isinstance(tool, McpBackedTool):
 
                 async def before_send() -> None:
@@ -1896,7 +1921,11 @@ class AgentSupervisor:
                 if not result["success"]:
                     result["error"] = "MCP tool reported an error"
             else:
-                output = await tool.execute(context, dict(call.arguments))
+                token = restricted_files.set(active)
+                try:
+                    output = await tool.execute(context, dict(call.arguments))
+                finally:
+                    restricted_files.reset(token)
                 result = {"success": True, "output": output}
         except FenceLostError:
             raise
