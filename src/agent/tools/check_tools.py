@@ -156,13 +156,13 @@ class RunChecksTool(Tool):
     """Run project lint and typecheck commands."""
 
     name = "run_checks"
-    description = "Run project lint and typecheck commands in order."
+    description = "Run lint and typecheck, or kind=test in the configured isolated test image."
     risk_level = RiskLevel.process_execution
     allowed_modes = frozenset({"dev"})
     input_schema = {
         "type": "object",
         "properties": {
-            "kind": {"type": "string", "enum": ["lint", "typecheck", "all"]},
+            "kind": {"type": "string", "enum": ["lint", "typecheck", "all", "test"]},
         },
         "required": ["kind"],
         "additionalProperties": False,
@@ -173,6 +173,10 @@ class RunChecksTool(Tool):
 
     async def execute(self, context: ToolContext, arguments: dict[str, Any]) -> dict[str, Any]:
         kind = str(arguments["kind"])
+        if kind == "test":
+            from agent.isolated_checks import test_project
+
+            return await test_project(context)
         checks = detect_checks(context.project_root)
         if kind != "all":
             checks = [check for check in checks if check.kind == kind]

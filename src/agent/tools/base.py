@@ -35,6 +35,8 @@ class ToolContext:
     spawn_child: SpawnChildCallback | None = None
     sandbox: SandboxPolicy | None = None
     post_message: PostMessageCallback | None = None
+    create_only: bool = False
+    test_image: str | None = None
 
 
 class Tool(ABC):

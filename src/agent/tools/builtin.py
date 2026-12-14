@@ -12,7 +12,7 @@ import regex
 
 from agent.sandbox import SandboxUnavailableError
 from agent.sandbox import prepare as prepare_sandbox
-from agent.security import PathGuard, PathSecurityError
+from agent.security import PathGuard, PathSecurityError, restricted_files, restricted_path
 
 if TYPE_CHECKING:
     from agent.safe_fs import ProjectFS
@@ -87,6 +87,11 @@ class ListDirTool(Tool):
             for item in sorted(
                 path.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())
             )
+            if not restricted_files.get()
+            or (
+                not item.is_symlink()
+                and not restricted_path(item.relative_to(context.project_root))
+            )
         ]
         return {"path": str(path.relative_to(context.project_root)), "entries": entries[:1000]}
 
@@ -111,7 +116,13 @@ class ReadFileTool(Tool):
         path = PathGuard(context.project_root).resolve(str(arguments["path"]))
         if not path.is_file():
             raise ToolError("Path is not a file")
-        lines = _read_text(path).splitlines()
+        if restricted_files.get():
+            content = _safe_fs(context.project_root).read_text(
+                str(arguments["path"]), max_bytes=MAX_TEXT_BYTES
+            )
+        else:
+            content = _read_text(path)
+        lines = content.splitlines()
         start = max(1, int(arguments.get("start_line", 1)))
         count = min(2000, max(1, int(arguments.get("max_lines", 500))))
         selected = lines[start - 1 : start - 1 + count]
@@ -164,7 +175,12 @@ class SearchFilesTool(Tool):
                 guard.resolve(str(path))
                 if path.stat().st_size > MAX_TEXT_BYTES:
                     continue
-                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                content = (
+                    _safe_fs(project_root).read_text(str(path), max_bytes=MAX_TEXT_BYTES)
+                    if restricted_files.get()
+                    else path.read_text(encoding="utf-8")
+                )
+                for number, line in enumerate(content.splitlines(), 1):
                     if pattern.search(line, timeout=0.05):
                         matches.append(
                             {
@@ -175,7 +191,7 @@ class SearchFilesTool(Tool):
                         )
                         if len(matches) >= limit:
                             return {"matches": matches, "truncated": True}
-            except (OSError, UnicodeDecodeError, TimeoutError, ValueError):
+            except (OSError, UnicodeDecodeError, TimeoutError, ValueError, ToolError):
                 continue
         return {"matches": matches, "truncated": False}
 
@@ -297,7 +313,11 @@ class WriteFileTool(Tool):
 
     async def execute(self, context: ToolContext, arguments: dict[str, Any]) -> dict[str, Any]:
         content = str(arguments["content"])
-        relative = _safe_fs(context.project_root).write_text(str(arguments["path"]), content)
+        fs = _safe_fs(context.project_root)
+        if context.create_only:
+            relative = fs.create_text_exclusive(str(arguments["path"]), content)
+        else:
+            relative = fs.write_text(str(arguments["path"]), content)
         return {"path": str(relative), "bytes_written": len(content.encode("utf-8"))}
 
 

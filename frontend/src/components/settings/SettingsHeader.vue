@@ -13,6 +13,7 @@ const SECTIONS = [
   { name: "settings-speech", label: "Голос" },
   { name: "settings-skills", label: "Навыки" },
   { name: "settings-mcp", label: "MCP" },
+  { name: "settings-autonomy", label: "Доступ" },
 ] as const;
 
 function back(): void {

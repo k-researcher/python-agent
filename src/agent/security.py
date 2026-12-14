@@ -1,6 +1,42 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from pathlib import Path
+
+restricted_files: ContextVar[bool] = ContextVar("restricted_files", default=False)
+
+
+def restricted_path(path: Path) -> bool:
+    return (
+        is_sensitive_path(path)
+        or any(
+            part.casefold().rstrip(". ")
+            in {
+                ".git",
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".docker",
+                ".codex",
+                ".agent",
+                ".agents",
+                ".claude",
+                ".github",
+                ".gitlab",
+                ".gitlab-ci.yml",
+                ".gitmodules",
+                ".gitattributes",
+                "data",
+                "storage",
+                ".venv",
+                "node_modules",
+            }
+            or part.casefold().startswith(".env")
+            or ":" in part
+            for part in path.parts
+        )
+        or path.suffix.lower() in {".pem", ".kdbx"}
+    )
 
 
 class PathSecurityError(ValueError):
@@ -55,6 +91,12 @@ class PathGuard:
             resolved.relative_to(self.root)
         except ValueError as exc:
             raise PathSecurityError("Path is outside the selected project") from exc
+        if restricted_files.get() and (
+            restricted_path(resolved.relative_to(self.root))
+            or resolved != candidate
+            or (resolved.is_file() and resolved.stat().st_nlink > 1)
+        ):
+            raise PathSecurityError("Защищённый путь или ссылка")
         if not allow_sensitive and is_sensitive_path(resolved):
             raise PathSecurityError("Access to secret-bearing files is blocked")
         return resolved

@@ -8,7 +8,14 @@ from fastapi.responses import FileResponse, JSONResponse
 SESSION_ROUTE = re.compile(r"s/[A-Za-z0-9_-]+\Z")
 # Client routes without a parameter; a direct link or a reload of them gets the app page.
 APP_ROUTES = frozenset(
-    {"login", "settings/models", "settings/speech", "settings/skills", "settings/mcp"}
+    {
+        "login",
+        "settings/models",
+        "settings/speech",
+        "settings/skills",
+        "settings/mcp",
+        "settings/autonomy",
+    }
 )
 
 

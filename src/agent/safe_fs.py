@@ -22,7 +22,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from agent.security import PathSecurityError, is_sensitive_path
+from agent.security import PathSecurityError, is_sensitive_path, restricted_files, restricted_path
 from agent.tools.base import ToolError
 
 _MAX_EDIT_BYTES = 1_000_000
@@ -68,7 +68,7 @@ class ProjectFS(ABC):
             relative = raw
         if not relative.parts:
             raise ToolError("Path must name a file")
-        if is_sensitive_path(relative):
+        if is_sensitive_path(relative) or (restricted_files.get() and restricted_path(relative)):
             raise PathSecurityError("Access to secret-bearing files is blocked")
         return relative
 
@@ -293,9 +293,7 @@ class SafeProjectFS(ProjectFS):
         return relative
 
     @contextmanager
-    def _parent(
-        self, relative: Path, *, create_parents: bool = False
-    ) -> Iterator[tuple[int, str]]:
+    def _parent(self, relative: Path, *, create_parents: bool = False) -> Iterator[tuple[int, str]]:
         descriptors: list[int] = []
         try:
             parent_fd = self._open_directory(str(self.root), None)

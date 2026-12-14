@@ -5,6 +5,7 @@ import { ApiError } from "./api/client";
 import LoginView from "./views/LoginView.vue";
 import HomeView from "./views/HomeView.vue";
 import SessionView from "./views/SessionView.vue";
+import SettingsAutonomyView from "./views/SettingsAutonomyView.vue";
 import SettingsMcpView from "./views/SettingsMcpView.vue";
 import SettingsModelsView from "./views/SettingsModelsView.vue";
 import SettingsSkillsView from "./views/SettingsSkillsView.vue";
@@ -68,6 +69,7 @@ export const router = createRouter({
     { path: "/settings/models", name: "settings-models", component: SettingsModelsView },
     { path: "/settings/speech", name: "settings-speech", component: SettingsSpeechView },
     { path: "/settings/skills", name: "settings-skills", component: SettingsSkillsView },
+    { path: "/settings/autonomy", name: "settings-autonomy", component: SettingsAutonomyView },
     { path: "/settings/mcp", name: "settings-mcp", component: SettingsMcpView },
     { path: "/login", name: "login", component: LoginView },
     { path: "/:pathMatch(.*)*", redirect: { name: "home" } },
