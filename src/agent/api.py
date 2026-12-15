@@ -54,6 +54,7 @@ from agent.runtime import TERMINAL_STATUSES, AgentSupervisor
 from agent.schemas import (
     ApprovalDecision,
     ApprovalRead,
+    ChatPreferences,
     EventRead,
     KnowledgeDocumentRead,
     MessageCreate,
@@ -73,8 +74,9 @@ from agent.session_budget_store import (
     load_budget_usage,
     resolve_budget_limits,
 )
-from agent.session_service import create_session_record
+from agent.session_service import apply_pending_mode, create_session_record
 from agent.usage_ledger import summarize_session_usage
+from agent.workspace_service import WorkspaceAccessDenied, require_session_access
 
 
 async def _personal_session_route(request: Request, db: AsyncSession = Depends(get_db)) -> None:
@@ -562,6 +564,76 @@ async def _dispatch_session_run(
         raise HTTPException(
             503, "The run could not be scheduled. Saved messages are kept; retry Start, not Send"
         ) from exc
+
+
+@router.patch("/sessions/{session_id}/preferences", response_model=SessionRead)
+async def change_chat_preferences(
+    session_id: str, payload: ChatPreferences, request: Request, db: AsyncSession = Depends(get_db)
+) -> SessionRead:
+    """Сохранить настройки, не прерывая текущий ответ и выполнение инструментов."""
+    from agent.session_inbox import lock_session
+
+    if payload.mode is None and payload.reasoning_effort is None:
+        raise HTTPException(422, "Выберите роль или уровень рассуждений.")
+    if payload.reasoning_effort is not None:
+        # При отправке сообщения настройки модели тоже блокируются раньше сессии.
+        await lock_model_settings(db)
+    session = await lock_session(db, session_id)
+    if session is None:
+        raise HTTPException(404, "Сессия не найдена.")
+    if session.engine_profile is not None:
+        raise HTTPException(409, "Параметры внешнего агента задаются при создании чата.")
+    project = await db.get(Project, session.project_id)
+    if project is None:
+        raise HTTPException(404, "Проект не найден.")
+    if project.workspace_id is not None:
+        try:
+            await require_session_access(db, request.state.actor_user_id, session.id, control=True)
+        except WorkspaceAccessDenied as exc:
+            raise HTTPException(403, "Нет прав на изменение параметров чата.") from exc
+
+    config = dict(session.configuration or {})
+    if payload.reasoning_effort is not None:
+        models = await effective_registry(db, settings)
+        if session.llm_profile not in models.models:
+            raise HTTPException(409, "Модель недоступна. Выберите другую модель.")
+        model = select_model(models, session.llm_profile)
+        try:
+            validate_effort(model, payload.reasoning_effort)
+        except ValueError as exc:
+            raise HTTPException(422, "Этот уровень рассуждений недоступен для модели.") from exc
+        config["reasoning_effort"] = payload.reasoning_effort
+        config["reasoning_generation"] = session.run_generation
+
+    if payload.mode is not None:
+        if session.parent_id is not None:
+            raise HTTPException(409, "Роль дочернего агента задаётся при запуске.")
+        if payload.mode == session.mode:
+            config.pop("pending_mode", None)
+        else:
+            if not (settings.prompts_dir / f"{payload.mode}.md").is_file():
+                raise HTTPException(409, "Нет инструкций для этой роли.")
+            config["pending_mode"] = payload.mode
+    session.configuration = config
+    if config.get("pending_mode") and session.status in _INACTIVE:
+        pending = await db.scalar(
+            select(ToolCall.id)
+            .where(
+                ToolCall.session_id == session.id,
+                ToolCall.status.in_(("pending", "running", "awaiting_confirmation")),
+            )
+            .limit(1)
+        )
+        if pending is None:
+            try:
+                await apply_pending_mode(db, settings, session, project)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, "Не удалось загрузить инструкции роли.") from exc
+    event = await add_event(db, "session.preferences_changed", {}, session_id)
+    await db.commit()
+    await publish([event])
+    await db.refresh(session)
+    return await _session_read(db, session)
 
 
 @router.post("/sessions/{session_id}/messages", response_model=MessageRead, status_code=201)

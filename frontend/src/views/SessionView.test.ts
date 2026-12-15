@@ -114,6 +114,71 @@ describe("SessionView", () => {
     expect(setModel).toHaveBeenCalledWith("other");
   });
 
+  it("saves both preferences while streaming without sending another message", async () => {
+    const store = prepareSession();
+    useAppStore().config!.llm_profiles[0]!.reasoning_efforts = ["low", "high"];
+    store.session!.configuration = { reasoning_effort: "high" };
+    store.session!.status = "running";
+    const send = vi.spyOn(store, "send");
+    const patch = vi.spyOn(store, "setPreferences").mockImplementation(async value => {
+      store.session!.configuration = { ...store.session!.configuration,
+        ...(value.mode ? { pending_mode: value.mode } : value) };
+    });
+    const wrapper = mount(SessionView, { props: { id: "s1" }, global: { plugins: [router] } });
+    await flushPromises();
+    const mode = wrapper.get('[data-testid="session-mode-select"]');
+    const effort = wrapper.get('[data-testid="composer-effort"]');
+    expect((effort.element as HTMLSelectElement).value).toBe("high");
+    expect(mode.attributes("disabled")).toBeUndefined();
+    expect(effort.attributes("disabled")).toBeUndefined();
+    await mode.setValue("arch");
+    await flushPromises();
+    await effort.setValue("low");
+    await flushPromises();
+    expect(patch.mock.calls).toEqual([[{mode: "arch"}], [{reasoning_effort: "low"}]]);
+    expect(store.session!.mode).toBe("dev");
+    expect(store.session!.configuration!.reasoning_effort).toBe("low");
+    expect(send).not.toHaveBeenCalled();
+    expect((mode.element as HTMLSelectElement).value).toBe("arch");
+    expect((effort.element as HTMLSelectElement).value).toBe("low");
+    expect(wrapper.get('[data-testid="agent-settings-button"]').text()).toContain("Архитектор");
+    await effort.setValue("auto");
+    await flushPromises();
+    expect(patch).toHaveBeenLastCalledWith({ reasoning_effort: "auto" });
+    wrapper.unmount();
+  });
+
+  it("rolls back rejected changes without losing a draft", async () => {
+    const store = prepareSession();
+    useAppStore().config!.llm_profiles[0]!.reasoning_efforts = ["low", "high"];
+    vi.spyOn(store, "setPreferences").mockRejectedValue(new Error("Нет доступа"));
+    const wrapper = mount(SessionView, { props: { id: "s1" }, global: { plugins: [router] } });
+    await flushPromises();
+    await wrapper.get('[data-testid="composer-input"]').setValue("Черновик");
+    const mode = wrapper.get('[data-testid="session-mode-select"]');
+    const effort = wrapper.get('[data-testid="composer-effort"]');
+    await mode.setValue("arch");
+    await flushPromises();
+    await effort.setValue("high");
+    await flushPromises();
+    expect((mode.element as HTMLSelectElement).value).toBe("dev");
+    expect((effort.element as HTMLSelectElement).value).toBe("auto");
+    expect(wrapper.get('[data-testid="session-model-error"]').text()).toContain("Нет доступа");
+    expect((wrapper.get('[data-testid="composer-input"]').element as HTMLTextAreaElement).value).toBe("Черновик");
+    wrapper.unmount();
+  });
+
+  it("explains a fixed reasoning level and keeps the child role locked", async () => {
+    const store = prepareSession();
+    store.session!.parent_id = "parent";
+    const wrapper = mount(SessionView, { props: { id: "s1" }, global: { plugins: [router] } });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="session-mode-select"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="composer-effort"]').attributes("disabled")).toBeDefined();
+    expect(wrapper.text()).toContain("нет ручного выбора");
+    wrapper.unmount();
+  });
+
   it("keeps the model while a run is active", async () => {
     const store = prepareSession();
     store.session = { ...store.session!, status: "running" };

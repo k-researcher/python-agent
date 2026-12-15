@@ -119,6 +119,16 @@ describe("api client request", () => {
   });
 });
 
+it("saves role and reasoning without sending a message", async () => {
+  stubFetch(async (input, init) => {
+    expect(String(input)).toContain("/api/sessions/s1/preferences");
+    expect(init?.method).toBe("PATCH");
+    expect(JSON.parse(String(init?.body))).toEqual({ mode: "arch", reasoning_effort: "auto" });
+    return jsonResponse(200, { id: "s1" });
+  });
+  await api.setChatPreferences("s1", { mode: "arch", reasoning_effort: "auto" });
+});
+
 describe("api.sendMessage", () => {
   it("sends reasoning_effort when provided", async () => {
     stubFetch(async (_input, init) => {

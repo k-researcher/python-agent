@@ -16,6 +16,11 @@ export interface SnapshotStamp {
   completed_streams?: Array<{ generation: number; stream_no: number; stream_id: string }>;
 }
 
+export interface ChatPreferences {
+  mode?: SessionMode;
+  reasoning_effort?: string;
+}
+
 export interface Session extends SnapshotStamp {
   error_code?: string | null;
   id: string;
