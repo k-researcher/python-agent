@@ -1,6 +1,7 @@
 import type {
   Approval,
   AttachmentInput,
+  ChatPreferences,
   ContextStats,
   Message,
   MonitorRow,
@@ -170,6 +171,11 @@ export const api = {
     request(`/api/sessions/${sessionId}/archive`, { method: "POST" }),
   unarchive: (sessionId: string): Promise<{ archived: boolean }> =>
     request(`/api/sessions/${sessionId}/unarchive`, { method: "POST" }),
+  setChatPreferences: (id: string, patch: ChatPreferences): Promise<Session> =>
+    request<Session>(`/api/sessions/${id}/preferences`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   setSessionModel: (sessionId: string, llmProfile: string): Promise<Session> =>
     request<Session>(`/api/sessions/${sessionId}/model`, {
       method: "POST",

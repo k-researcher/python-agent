@@ -165,6 +165,12 @@ class SessionModelChange(BaseModel):
     llm_profile: str = Field(min_length=1, max_length=100)
 
 
+class ChatPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: SessionMode | None = None
+    reasoning_effort: str | None = Field(default=None, min_length=1, max_length=20)
+
+
 class MessageCreate(BaseModel):
     content: str = Field(max_length=2_000_000)
     # Level for this message and the tool loop that follows it: "auto" or a model level.

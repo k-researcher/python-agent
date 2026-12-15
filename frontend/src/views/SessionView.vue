@@ -11,11 +11,12 @@ import { useAppStore } from "../stores/app";
 import ChatTimeline from "../components/chat/ChatTimeline.vue";
 import Composer from "../components/chat/Composer.vue";
 import AgentSettings from "../components/chat/AgentSettings.vue";
+import type { ChatPreferences } from "../api/types";
 import type { RejectPayload, SendPayload } from "../components/chat/types";
 import { toUpload } from "../components/chat/attachments";
 import { toChatTimelineItems, toModelOptions } from "../uiAdapters";
 import { sessionStatusLabel, stopReasonText } from "../components/layout/status";
-import { modeLabel as resolveModeLabel } from "../modes";
+import { MODE_LABELS, SESSION_MODES, modeLabel as resolveModeLabel, type SessionMode } from "../modes";
 
 const props = defineProps<{ id: string }>();
 const route = useRoute();
@@ -27,7 +28,7 @@ const isOpening = ref(true);
 const openError = ref("");
 const sendError = ref("");
 const isSending = ref(false);
-const selectedEffort = ref("auto");
+const saving = ref<ChatPreferences | null>(null);
 const isChangingModel = ref(false);
 const modelError = ref("");
 
@@ -93,7 +94,10 @@ const modelOptions = computed(() => {
   }
   return options;
 });
-const modeLabel = computed(() => resolveModeLabel(session.value?.mode));
+const pendingMode = computed(() => session.value?.configuration?.pending_mode);
+const selectedMode = computed(() => saving.value?.mode
+  ?? (typeof pendingMode.value === "string" ? pendingMode.value : session.value?.mode));
+const modeLabel = computed(() => resolveModeLabel(selectedMode.value));
 const engineHealthLabel = computed(() => {
   const health = session.value?.engine_state?.health;
   if (health?.diagnostic) return health.diagnostic;
@@ -119,7 +123,33 @@ const efforts = computed<string[]>(() => {
   return [...new Set(["auto", ...(profile?.reasoning_efforts ?? [])])];
 });
 
+const selectedEffort = computed(() => {
+  const model = appStore.config?.llm_profiles.find(p => p.name === session.value?.llm_profile);
+  const value = saving.value?.reasoning_effort ?? session.value?.configuration?.reasoning_effort
+    ?? model?.default_reasoning_effort;
+  return typeof value === "string" && efforts.value.includes(value) ? value : "auto";
+});
+const manualProfiles = computed(() => appStore.config?.llm_profiles
+  .filter(p => p.configured && p.available !== "failed" && p.reasoning_efforts?.some(level => level !== "auto"))
+  .map(p => p.name).join(", "));
+
+async function savePreferences(patch: ChatPreferences) {
+  if (saving.value || isSending.value || external.value || isChangingModel.value) return;
+  const seq = openSeq;
+  saving.value = patch;
+  modelError.value = "";
+  try {
+    await sessionStore.setPreferences(patch);
+  } catch (cause) {
+    if (seq === openSeq) modelError.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    if (seq === openSeq) saving.value = null;
+  }
+}
+
 function handleRouteChange(id: string): void {
+  saving.value = null;
+  modelError.value = "";
   const seq = ++openSeq;
   isOpening.value = true;
   openError.value = "";
@@ -169,14 +199,13 @@ async function onSend(payload: SendPayload): Promise<void> {
   // Composer clears its own text + draft on emit, so the payload must be saved
   // here before the HTTP call to restore it if the request fails.
   const pendingText = payload.text;
+  const id = props.id;
   try {
-    await sessionStore.send(
-      pendingText,
-      !external.value && payload.effort !== "auto" ? payload.effort : undefined,
-      toUpload(payload.files),
-    );
+    await sessionStore.send(pendingText, undefined, toUpload(payload.files));
+    if (props.id !== id) return;
     clearDraft();
   } catch (cause) {
+    if (props.id !== id) return;
     sendError.value = cause instanceof Error ? cause.message : String(cause);
     // Restore the lost text into the composer via a fresh draft key (remount).
     restoreDraft(pendingText);
@@ -301,14 +330,16 @@ function onOpenChild(id: string): void {
       <Composer
         ref="composer"
         :busy="busy"
-        :disabled="!modelAvailable"
+        :disabled="!modelAvailable || !!saving"
         :draft-key="draftKey"
         :efforts="efforts"
+        :selected-effort="selectedEffort"
+        :effort-locked="isSending || isChangingModel || !!saving || efforts.length < 2"
         controls-target="#session-agent-controls"
         placeholder="Продолжить диалог…"
         @send="onSend"
         @stop="onStop"
-        @update:effort="selectedEffort = $event"
+        @update:effort="savePreferences({ reasoning_effort: $event })"
       >
         <template #options>
           <div v-if="external" class="agent-control" title="Внешний агент задаётся при создании сессии">
@@ -319,7 +350,7 @@ function onOpenChild(id: string): void {
             <span>Модель</span>
             <select
               :value="session.llm_profile ?? ''"
-              :disabled="busy || isChangingModel || modelOptions.length === 0"
+              :disabled="busy || isChangingModel || !!saving || modelOptions.length === 0"
               aria-label="Модель сессии"
               data-testid="session-model-select"
               @change="onModelChange"
@@ -329,10 +360,34 @@ function onOpenChild(id: string): void {
               </option>
             </select>
           </label>
-          <div class="agent-control" title="Роль задаётся при создании сессии">
+          <div v-if="external || session.parent_id" class="agent-control" title="Роль задана при запуске">
             <span>Роль</span>
             <span class="agent-value" data-testid="session-mode">{{ modeLabel }}</span>
           </div>
+          <label v-else class="agent-control">
+            <span>Роль</span>
+            <select
+              :value="selectedMode"
+              :disabled="isSending || isChangingModel || !!saving"
+              aria-label="Роль агента"
+              data-testid="session-mode-select"
+              @change="savePreferences({ mode: ($event.target as HTMLSelectElement).value as SessionMode })"
+            >
+              <option v-for="mode in SESSION_MODES" :key="mode" :value="mode">{{ MODE_LABELS[mode] }}</option>
+            </select>
+          </label>
+        </template>
+        <template v-if="!external" #settings-note>
+          <small class="preferences-note" role="status">
+            <template v-if="saving">Сохраняю…</template>
+            <template v-else-if="pendingMode">Роль изменится после завершения текущего шага.</template>
+            <template v-else-if="busy">Изменения действуют со следующего запроса к модели.</template>
+            <template v-else>Настройки сохраняются в этом чате.</template>
+            <template v-if="efforts.length === 1">
+              У модели нет ручного выбора уровня рассуждений.
+              <template v-if="manualProfiles">Доступен у профилей {{ manualProfiles }}.</template>
+            </template>
+          </small>
         </template>
       </Composer>
     </template>
@@ -361,6 +416,13 @@ function onOpenChild(id: string): void {
   flex-direction: column;
   height: 100%;
   min-height: 0;
+}
+
+.preferences-note {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
 }
 
 .session-header {

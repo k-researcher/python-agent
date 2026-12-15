@@ -5,7 +5,7 @@ const labels: Record<string, string> = {
   low: "Низкий",
   medium: "Средний",
   high: "Высокий",
-  xhigh: "Максимум",
+  xhigh: "Очень высокий",
   max: "Максимум",
 };
 

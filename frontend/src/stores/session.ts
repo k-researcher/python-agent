@@ -5,6 +5,7 @@ import {
   isStreamDeltaEvent,
   type Approval,
   type AttachmentInput,
+  type ChatPreferences,
   type ContextStats,
   type Message,
   type OutboundAudit,
@@ -296,6 +297,17 @@ export const useSessionStore = defineStore("session", () => {
     }
   }
 
+  async function setPreferences(patch: ChatPreferences): Promise<void> {
+    const id = sessionId.value;
+    const gen = generation;
+    if (id == null) return;
+    const updated = await api.setChatPreferences(id, patch);
+    if (!isCurrent(id, gen) || !session.value || (updated.revision ?? 0) < acceptedRevision) return;
+    // Во время сохранения мог уже начаться следующий шаг ответа.
+    session.value = { ...session.value, mode: updated.mode, configuration: updated.configuration };
+    latestRevision = Math.max(latestRevision, updated.revision ?? 0);
+  }
+
   /** Continue the session on another model; the next run uses it. */
   async function setModel(llmProfile: string): Promise<void> {
     const id = sessionId.value;
@@ -403,6 +415,7 @@ export const useSessionStore = defineStore("session", () => {
       case "outbound.audit":
       case "context.compacted":
       case "session.child_created":
+      case "session.preferences_changed":
       case "session.model_changed":
         void reloadAll().catch(() => {});
         break;
@@ -470,6 +483,7 @@ export const useSessionStore = defineStore("session", () => {
     resolve,
     stop,
     setModel,
+    setPreferences,
     applyEvent,
     reloadAll,
     timeline,

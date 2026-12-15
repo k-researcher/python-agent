@@ -21,7 +21,17 @@ export interface ProviderView {
   key_env?: string | null;
 }
 
+export interface ReasoningOptions {
+  supported: boolean;
+  allowed_efforts: string[];
+  default_effort: string | null;
+  wire_parameter: "reasoning_effort" | "thinking_budget" | "enable_thinking" | null;
+  history?: "none" | "current_turn" | "all";
+  tags?: unknown;
+}
+
 export interface ModelView {
+  reasoning?: ReasoningOptions;
   id: string;
   provider: string;
   model: string;
@@ -91,6 +101,7 @@ export interface ProviderPatch {
 }
 
 export interface ModelPatch {
+  reasoning?: ReasoningOptions;
   provider?: string;
   model?: string;
   context_window?: number;

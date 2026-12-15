@@ -15,6 +15,8 @@ const props = withDefaults(
     stoppable?: boolean;
     draftKey?: string;
     efforts?: string[];
+    selectedEffort?: string;
+    effortLocked?: boolean;
     placeholder?: string;
     controlsTarget?: string;
   }>(),
@@ -24,6 +26,7 @@ const props = withDefaults(
     stoppable: true,
     draftKey: "",
     efforts: () => ["auto"],
+    effortLocked: undefined,
     placeholder: "Что делаем?",
     controlsTarget: "",
   },
@@ -39,10 +42,17 @@ const MAX_ROWS = 10;
 const accessGeneration = draftGeneration();
 
 const text = ref("");
-const effort = ref(props.efforts[0] ?? "auto");
+const localEffort = ref(props.efforts[0] ?? "auto");
+const effort = computed({
+  get: () => props.selectedEffort ?? localEffort.value,
+  set: (value: string) => {
+    localEffort.value = value;
+    emit("update:effort", value);
+  },
+});
 const textarea = ref<HTMLTextAreaElement | null>(null);
 const controlsHost = ref<HTMLElement | null>(null);
-watch(effort, (value) => emit("update:effort", value), { immediate: true });
+
 
 function resolveControlsHost(): void {
   controlsHost.value = props.controlsTarget ? document.querySelector<HTMLElement>(props.controlsTarget) : null;
@@ -316,10 +326,11 @@ function send(): void {
       <slot name="options" />
       <label v-if="efforts.length" class="agent-control effort">
         <span>Рассуждения</span>
-        <select v-model="effort" :disabled="busy" aria-label="Уровень рассуждений" data-testid="composer-effort">
+        <select v-model="effort" :disabled="effortLocked ?? busy" aria-label="Уровень рассуждений" data-testid="composer-effort">
           <option v-for="level in efforts" :key="level" :value="level">{{ reasoningLabel(level) }}</option>
         </select>
       </label>
+      <slot name="settings-note" />
     </div>
     </Teleport>
   </div>

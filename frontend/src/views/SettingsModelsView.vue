@@ -4,6 +4,7 @@
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { CircleAlert, Info, Plus, Search, Trash2, TriangleAlert, X } from "lucide-vue-next";
+import ModelReasoning from "../components/settings/ModelReasoning.vue";
 import { ApiError } from "../api/client";
 import {
   modelSettings,
@@ -11,6 +12,7 @@ import {
   type KeySource,
   type LocalServer,
   type ModelPatch,
+  type ReasoningOptions,
   type ModelView,
   type ModelsView,
   type ProbeResult,
@@ -419,6 +421,10 @@ async function saveLimits(item: ModelView): Promise<void> {
       : { input_per_mtok: edited.input, output_per_mtok: edited.output };
   }
   await apply(`model:${item.id}`, () => modelSettings.putModel(item.id, patch, saveOptions()));
+}
+
+function saveReasoning(item: ModelView, reasoning: ReasoningOptions) {
+  return apply(`model:${item.id}`, () => modelSettings.putModel(item.id, { reasoning }, saveOptions()));
 }
 
 function toggleProvider(item: ProviderView): Promise<boolean> {
@@ -897,6 +903,10 @@ onMounted(() => { void load(); void scan(); });
               {{ limitsError(item) }}
             </span>
           </div>
+          <ModelReasoning
+            :value="item.reasoning" :busy="!!busy"
+            @save="saveReasoning(item, $event)"
+          />
         </article>
       </section>
 

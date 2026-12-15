@@ -103,7 +103,7 @@ from agent.session_inbox import (
     promote_notices,
     retryable,
 )
-from agent.session_service import create_session_record
+from agent.session_service import apply_pending_mode, create_session_record
 from agent.skill_library import project_skill_set
 from agent.source_execution import capture_source_revision, validate_source_execution
 from agent.source_lifecycle import source_registry
@@ -1029,6 +1029,14 @@ class AgentSupervisor:
         fresh = await lock_session(db, session.id)
         if fresh is None:
             return False
+        # К этому моменту завершены все действия предыдущей роли. После смены
+        # инструкций заново читаем контекст до следующего запроса к модели.
+        if (fresh.configuration or {}).get("pending_mode"):
+            await apply_pending_mode(db, self.settings, fresh, session.project)
+            pending.append(await add_event(db, "session.preferences_changed", {}, fresh.id))
+            await db.commit()
+            await publish(pending)
+            return True
         if await has_eligible(db, fresh, self.settings):
             now = datetime.now(UTC)
             usage = await load_budget_usage(db, fresh, now)
@@ -1996,14 +2004,20 @@ class AgentSupervisor:
                 recent_errors += 1
             else:
                 break
+        # Выбор во время ответа новее уровня, с которым отправили сообщение.
+        config = session.configuration or {}
+        changed = (
+            "reasoning_generation" in config
+            and config["reasoning_generation"] == session.run_generation
+        )
         return decide(
             model,
-            message_effort=users[-1].reasoning_effort if users else None,
-            session_effort=(session.configuration or {}).get("reasoning_effort"),
+            message_effort=users[-1].reasoning_effort if users and not changed else None,
+            session_effort=config.get("reasoning_effort"),
             mode=session.mode,
             task_chars=len(users[0].content or "") if users else 0,
             recent_errors=recent_errors,
-            turn_effort=max(sent, key=EFFORT_ORDER.index) if sent else None,
+            turn_effort=max(sent, key=EFFORT_ORDER.index) if sent and not changed else None,
         )
 
     def context_for(self, model: ResolvedModel | None = None) -> ContextManager:
