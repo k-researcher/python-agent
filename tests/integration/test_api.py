@@ -106,8 +106,8 @@ class FakeProfileLLM:
             self.probe.active -= 1
 
 
-def wait_for_status(client: TestClient, session_id: str, expected: str) -> None:
-    deadline = time.monotonic() + 3
+def wait_for_status(client: TestClient, session_id: str, expected: str, timeout: float = 3) -> None:
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         response = client.get(f"/api/sessions/{session_id}")
         if response.json()["status"] == expected:

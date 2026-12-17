@@ -296,6 +296,12 @@ class ReadManyTool(Tool):
         return {"files": files}
 
 
+def _reviewed_text(fs: ProjectFS, context: ToolContext, path: str) -> str:
+    original = fs.read_text(path, max_bytes=MAX_TEXT_BYTES, single_link=True)
+    context.verify_sources([original])
+    return original
+
+
 class WriteFileTool(Tool):
     name = "write_file"
     description = "Create or overwrite an UTF-8 text file inside the selected project."
@@ -316,6 +322,9 @@ class WriteFileTool(Tool):
         fs = _safe_fs(context.project_root)
         if context.create_only:
             relative = fs.create_text_exclusive(str(arguments["path"]), content)
+        elif context.reviewed_version:
+            path = str(arguments["path"])
+            relative = fs.replace_if_unchanged(path, _reviewed_text(fs, context, path), content)
         else:
             relative = fs.write_text(str(arguments["path"]), content)
         return {"path": str(relative), "bytes_written": len(content.encode("utf-8"))}
@@ -339,24 +348,35 @@ class EditFileTool(Tool):
     }
 
     async def execute(self, context: ToolContext, arguments: dict[str, Any]) -> dict[str, Any]:
-        relative, replacements = _safe_fs(context.project_root).edit_text(
-            str(arguments["path"]),
-            str(arguments["old_text"]),
-            str(arguments["new_text"]),
-            replace_all=bool(arguments.get("replace_all", False)),
-        )
+        path = str(arguments["path"])
+        if context.reviewed_version:
+            relative, _, replacements = _apply_multi_edit(context, path, [arguments])
+        else:
+            relative, replacements = _safe_fs(context.project_root).edit_text(
+                path,
+                str(arguments["old_text"]),
+                str(arguments["new_text"]),
+                replace_all=bool(arguments.get("replace_all", False)),
+            )
         return {"path": str(relative), "replacements": replacements}
 
 
 def _apply_multi_edit(
-    root: Path, path_value: str, edits: list[dict[str, Any]]
+    context: ToolContext, path_value: str, edits: list[dict[str, Any]]
 ) -> tuple[Path, int, int]:
-    fs = _safe_fs(root)
+    fs = _safe_fs(context.project_root)
     applied = [
         (str(edit["old_text"]), str(edit["new_text"]), bool(edit.get("replace_all", False)))
         for edit in edits
     ]
-    relative, replacements = fs.edit_many(path_value, applied)
+    if context.reviewed_version:
+        from agent.safe_fs import apply_text_edits
+
+        original = _reviewed_text(fs, context, path_value)
+        updated, replacements = apply_text_edits(original, applied)
+        relative = fs.replace_if_unchanged(path_value, original, updated)
+    else:
+        relative, replacements = fs.edit_many(path_value, applied)
     return relative, len(applied), replacements
 
 
@@ -392,7 +412,7 @@ class MultiEditTool(Tool):
     async def execute(self, context: ToolContext, arguments: dict[str, Any]) -> dict[str, Any]:
         relative, edits_applied, replacements = await asyncio.to_thread(
             _apply_multi_edit,
-            context.project_root,
+            context,
             str(arguments["path"]),
             arguments["edits"],
         )
@@ -412,7 +432,12 @@ class RemoveFileTool(Tool):
     }
 
     async def execute(self, context: ToolContext, arguments: dict[str, Any]) -> dict[str, Any]:
-        relative = _safe_fs(context.project_root).remove_file(str(arguments["path"]))
+        path = str(arguments["path"])
+        fs = _safe_fs(context.project_root)
+        if context.reviewed_version:
+            relative = fs.remove_if_unchanged(path, _reviewed_text(fs, context, path))
+        else:
+            relative = fs.remove_file(path)
         return {"removed": str(relative)}
 
 
@@ -464,6 +489,33 @@ class ShellTool(Tool):
         command = shlex.split(str(arguments["command"]))
         if not command:
             raise ToolError("Command is empty")
+        if restricted_files.get() and command in (["git", "diff"], ["git", "status"]):
+            from agent.tools.git_tools import GitDiffTool, GitStatusTool
+
+            if command[1] == "diff":
+                output = (await GitDiffTool().execute(context, {}))["diff"]
+            else:
+                import json
+
+                output = json.dumps(await GitStatusTool().execute(context, {}), ensure_ascii=False)
+            return {"stdout": output, "stderr": "", "exit_code": 0, "truncated": False}
+        if context.isolated_commands:
+            from agent.isolated_checks import command_copy
+            from agent.redaction import redact
+
+            async with command_copy(context) as isolated:
+                result = await self._run(isolated, arguments, command)
+            result["workspace"] = "disposable_copy"
+            # A URL can carry a password: it must not return from the copy.
+            credentials = regex.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@")
+            for key in ("stdout", "stderr"):
+                result[key] = redact(credentials.sub(r"\1[REDACTED]@", result[key]))
+            return result
+        return await self._run(context, arguments, command)
+
+    async def _run(
+        self, context: ToolContext, arguments: dict[str, Any], command: list[str]
+    ) -> dict[str, Any]:
         trusted_path = trusted_program_path(command[0])
         if trusted_path is not None:
             command[0] = trusted_path
@@ -541,6 +593,9 @@ class ShellTool(Tool):
             with suppress(Exception):
                 await asyncio.shield(process.wait())
             raise
+        finally:
+            if context.sandbox and context.sandbox.hidden_project is not None:
+                _kill_process_tree(process)
         stdout, stdout_truncated = stdout_result
         stderr, stderr_truncated = stderr_result
         return {

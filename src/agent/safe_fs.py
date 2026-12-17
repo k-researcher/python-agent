@@ -43,6 +43,29 @@ def _posix_primitives_available() -> bool:
     )
 
 
+def apply_text_edits(content: str, edits: Sequence[tuple[str, str, bool]]) -> tuple[str, int]:
+    """Preview the exact replacements with the same limits as a write."""
+    content_bytes = len(content.encode("utf-8"))
+    replacements = 0
+    for number, (old, new, replace_all) in enumerate(edits, 1):
+        if not old or old not in content:
+            raise ToolError(f"Edit {number}: old_text was not found")
+        count = content.count(old)
+        if count > 1 and not replace_all:
+            raise ToolError(f"Edit {number}: old_text occurs {count} times; set replace_all=true")
+        occurrence_count = count if replace_all else 1
+        try:
+            delta_bytes = occurrence_count * (len(new.encode("utf-8")) - len(old.encode("utf-8")))
+        except UnicodeEncodeError as exc:
+            raise ToolError(f"Edit {number}: text is not valid UTF-8") from exc
+        if content_bytes + delta_bytes > _MAX_EDIT_BYTES:
+            raise ToolError(f"Edit {number}: result would exceed {_MAX_EDIT_BYTES} bytes")
+        content = content.replace(old, new, -1 if replace_all else 1)
+        content_bytes += delta_bytes
+        replacements += occurrence_count
+    return content, replacements
+
+
 class MissingFileError(ToolError):
     """The file does not exist."""
 
@@ -93,8 +116,12 @@ class ProjectFS(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def read_text(self, path: str, *, max_bytes: int) -> str:
-        """Read a UTF-8 text file of at most ``max_bytes`` bytes."""
+    def read_text(self, path: str, *, max_bytes: int, single_link: bool = False) -> str:
+        """Read a UTF-8 text file of at most ``max_bytes`` bytes.
+
+        With ``single_link`` the file must have exactly one name: a hard link is refused
+        on the open descriptor, whatever the directory entry was at the first check.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -197,37 +224,18 @@ class SafeProjectFS(ProjectFS):
         relative = self._relative_path(path)
         with self._parent(relative) as (parent_fd, name):
             content, existing = self._read_regular(name, parent_fd, _MAX_EDIT_BYTES)
-            content_bytes = len(content.encode("utf-8"))
-            replacements = 0
-            for number, (old, new, replace_all) in enumerate(edits, 1):
-                if not old or old not in content:
-                    raise ToolError(f"Edit {number}: old_text was not found")
-                count = content.count(old)
-                if count > 1 and not replace_all:
-                    raise ToolError(
-                        f"Edit {number}: old_text occurs {count} times; set replace_all=true"
-                    )
-                occurrence_count = count if replace_all else 1
-                try:
-                    delta_bytes = occurrence_count * (
-                        len(new.encode("utf-8")) - len(old.encode("utf-8"))
-                    )
-                except UnicodeEncodeError as exc:
-                    raise ToolError(f"Edit {number}: text is not valid UTF-8") from exc
-                if content_bytes + delta_bytes > _MAX_EDIT_BYTES:
-                    raise ToolError(f"Edit {number}: result would exceed {_MAX_EDIT_BYTES} bytes")
-                content = content.replace(old, new, -1 if replace_all else 1)
-                content_bytes += delta_bytes
-                replacements += occurrence_count
+            content, replacements = apply_text_edits(content, edits)
             self._replace_text(name, parent_fd, content, existing, check_conflict=True)
         return relative, replacements
 
-    def read_text(self, path: str, *, max_bytes: int) -> str:
+    def read_text(self, path: str, *, max_bytes: int, single_link: bool = False) -> str:
         relative = self._relative_path(path)
         if max_bytes < 0:
             raise ToolError("max_bytes must be non-negative")
         with self._parent(relative) as (parent_fd, name):
-            content, _existing = self._read_regular(name, parent_fd, max_bytes)
+            content, opened = self._read_regular(name, parent_fd, max_bytes)
+        if single_link and opened.st_nlink != 1:
+            raise ToolError("Hard links are not allowed")
         return content
 
     def remove_file(self, path: str) -> Path:
@@ -778,37 +786,18 @@ class PortableProjectFS(ProjectFS):
         relative = self._relative_path(path)
         target, parent = self._resolve(relative, create_parents=False)
         content, existing = self._read_regular(target, _MAX_EDIT_BYTES)
-        content_bytes = len(content.encode("utf-8"))
-        replacements = 0
-        for number, (old, new, replace_all) in enumerate(edits, 1):
-            if not old or old not in content:
-                raise ToolError(f"Edit {number}: old_text was not found")
-            count = content.count(old)
-            if count > 1 and not replace_all:
-                raise ToolError(
-                    f"Edit {number}: old_text occurs {count} times; set replace_all=true"
-                )
-            occurrence_count = count if replace_all else 1
-            try:
-                delta_bytes = occurrence_count * (
-                    len(new.encode("utf-8")) - len(old.encode("utf-8"))
-                )
-            except UnicodeEncodeError as exc:
-                raise ToolError(f"Edit {number}: text is not valid UTF-8") from exc
-            if content_bytes + delta_bytes > _MAX_EDIT_BYTES:
-                raise ToolError(f"Edit {number}: result would exceed {_MAX_EDIT_BYTES} bytes")
-            content = content.replace(old, new, -1 if replace_all else 1)
-            content_bytes += delta_bytes
-            replacements += occurrence_count
+        content, replacements = apply_text_edits(content, edits)
         self._replace_text(target, parent, content, existing, check_conflict=True)
         return relative, replacements
 
-    def read_text(self, path: str, *, max_bytes: int) -> str:
+    def read_text(self, path: str, *, max_bytes: int, single_link: bool = False) -> str:
         if max_bytes < 0:
             raise ToolError("max_bytes must be non-negative")
         relative = self._relative_path(path)
         target, _parent = self._resolve(relative, create_parents=False)
-        content, _existing = self._read_regular(target, max_bytes)
+        content, opened = self._read_regular(target, max_bytes)
+        if single_link and opened.st_nlink != 1:
+            raise ToolError("Hard links are not allowed")
         return content
 
     def remove_file(self, path: str) -> Path:

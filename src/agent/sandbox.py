@@ -126,6 +126,7 @@ class SandboxPolicy:
     allow_network: bool = False
     runtime_read_paths: tuple[str, ...] = field(default_factory=runtime_paths)
     project_access: Literal["normal", "read", "approved"] = "normal"
+    hidden_project: Path | None = None
 
 
 @functools.cache
@@ -308,6 +309,10 @@ def prepare(
         allow_network=policy.allow_network,
         project_access=policy.project_access,
     )
+    if policy.hidden_project is not None:
+        # A runtime prefix may overlap the original checkout. Never expose it to a copy.
+        hidden = _filters("subpath", _both_forms([str(policy.hidden_project)]))
+        text += f"(deny file-read* file-write* {hidden})\n"
     # HOME points to the private directory: tools do not read the real user configuration.
     environment = {
         "PATH": trusted_path(read_paths),

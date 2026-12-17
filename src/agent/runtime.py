@@ -1504,6 +1504,9 @@ class AgentSupervisor:
 
                 rules = await autonomy.current_policy(db, session)
                 requires_approval = False
+                independent_reads: list[ToolCall] = []
+                changed_paths: set[Path] = set()
+                unknown_effects = False
                 truncated = response.finish_reason == "length"
                 # The project root lets a tool prove that a local command stays inside it.
                 try:
@@ -1540,6 +1543,8 @@ class AgentSupervisor:
                             if policy["decision"] == "deny":
                                 raise ToolError("Запрещено правилами проекта: " + policy["rule"])
                             confirmation = policy["decision"] == "ask"
+                            if confirmation:
+                                await autonomy.check_repeat(db, session, name, arguments)
                     except Exception as exc:
                         call = ToolCall(
                             id=call_id,
@@ -1579,8 +1584,29 @@ class AgentSupervisor:
                     await db.flush()
 
                     if confirmation:
-                        db.add(Approval(tool_call_id=call.id))
+                        db.add(
+                            Approval(
+                                tool_call_id=call.id,
+                                generation=session.run_generation if policy else None,
+                            )
+                        )
                         requires_approval = True
+                    if policy and project_root:
+                        if name in autonomy.READS:
+                            if (
+                                not confirmation
+                                and not unknown_effects
+                                and autonomy.independent_read(project_root, call, changed_paths)
+                            ):
+                                independent_reads.append(call)
+                        elif name in autonomy.WRITES:
+                            targets = autonomy.write_targets(name, arguments)
+                            if targets:
+                                changed_paths.update(project_root / path for path in targets)
+                            else:
+                                unknown_effects = True
+                        elif policy["rule"] not in autonomy.WITHOUT_EFFECT:
+                            unknown_effects = True
 
                 await db.commit()
                 await emit_event(
@@ -1594,6 +1620,22 @@ class AgentSupervisor:
                     session.id,
                 )
                 if requires_approval:
+                    for ready in independent_reads:
+                        try:
+                            if not await self._execute_tool_call(db, session, ready):
+                                return
+                        except BudgetExceeded as error:
+                            await self._stop_session_by_budget(
+                                db, session_id, generation, error.reason
+                            )
+                            return
+                    if independent_reads:
+                        await db.refresh(session, with_for_update=True)
+                        if session.stop_requested or session.status in TERMINAL_STATUSES:
+                            return
+                        if session.status == SessionStatus.pending.value:
+                            # The last approval was resolved while a read ran.
+                            continue
                     session.status = SessionStatus.awaiting_confirmation.value
                     await db.commit()
                     await emit_event(
@@ -1910,7 +1952,9 @@ class AgentSupervisor:
             if active:
                 context = autonomy.limit_context(context, call)
                 context = replace(
-                    context, test_image=self.settings.autonomy_test_images.get(session.project_id)
+                    context,
+                    test_image=self.settings.autonomy_test_images.get(session.project_id),
+                    python_env=self.settings.autonomy_python_envs.get(session.project_id),
                 )
             if isinstance(tool, McpBackedTool):
 

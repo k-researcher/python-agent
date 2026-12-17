@@ -270,13 +270,13 @@ class ApplyPatchTool(Tool):
             raise ToolError(f"Patch exceeds {_MAX_PATCH_BYTES} bytes")
         patches = parse_unified_diff(patch)
         try:
-            return await asyncio.to_thread(self._apply, context.project_root, patches)
+            return await asyncio.to_thread(self._apply, context, patches)
         except PathSecurityError as exc:
             raise ToolError(str(exc)) from exc
 
     @staticmethod
-    def _apply(root: Path, patches: list[FilePatch]) -> dict[str, Any]:
-        fs = _safe_fs(root)
+    def _apply(context: ToolContext, patches: list[FilePatch]) -> dict[str, Any]:
+        fs = _safe_fs(context.project_root)
         # Pass one: read everything and apply all hunks in memory. Any failure
         # raises before a single file is touched.
         planned: list[tuple[str, str, str | None, str | None, int]] = []
@@ -315,6 +315,7 @@ class ApplyPatchTool(Tool):
                     raise ToolError(f"{path}: file does not exist")
                 new_content = apply_hunks(existing, patch.hunks, path=path)
                 planned.append((path, action, new_content, existing, len(patch.hunks)))
+        context.verify_sources(item[3] for item in planned)
         # Pass two: write everything out. Each operation re-checks that the
         # file is unchanged since pass one. A failure on any file triggers a
         # rollback of the files already changed in this pass.
@@ -344,6 +345,39 @@ class ApplyPatchTool(Tool):
         }
 
 
+def preview_lines(
+    original: str, start_line: int, end_line: int, new_text: str, expected_old_text: str | None
+) -> tuple[str, int, int]:
+    """Return the proposed text and counts without changing the file."""
+    if start_line < 1:
+        raise ToolError("start_line must be >= 1")
+    if end_line < start_line - 1:
+        raise ToolError("end_line must be >= start_line - 1")
+    lines = original.splitlines(keepends=True)
+    total = len(lines)
+    if end_line == start_line - 1:
+        # Insertion before start_line; the insertion point may sit just past
+        # the last line.
+        if start_line > total + 1:
+            raise ToolError("Insertion point is outside the file")
+        start_idx = start_line - 1
+        end_idx = start_line - 1
+        # Insertion after the last line of a file without a trailing
+        # newline must separate the new text onto its own line.
+        if start_line == total + 1 and total > 0 and not lines[-1].endswith("\n"):
+            new_text = "\n" + new_text
+    else:
+        if end_line > total:
+            raise ToolError("end_line is outside the file")
+        start_idx = start_line - 1
+        end_idx = end_line
+    replaced_text = "".join(lines[start_idx:end_idx])
+    if expected_old_text is not None and replaced_text != expected_old_text:
+        raise ToolError("expected_old_text does not match the current lines")
+    new_content = "".join(lines[:start_idx]) + new_text + "".join(lines[end_idx:])
+    return new_content, end_idx - start_idx, len(new_text.splitlines())
+
+
 class EditByLinesTool(Tool):
     name = "edit_by_lines"
     description = (
@@ -370,7 +404,7 @@ class EditByLinesTool(Tool):
         try:
             return await asyncio.to_thread(
                 self._edit,
-                context.project_root,
+                context,
                 str(arguments["path"]),
                 int(arguments["start_line"]),
                 int(arguments["end_line"]),
@@ -382,41 +416,19 @@ class EditByLinesTool(Tool):
 
     @staticmethod
     def _edit(
-        root: Path,
+        context: ToolContext,
         path_value: str,
         start_line: int,
         end_line: int,
         new_text: str,
         expected_old_text: str | None,
     ) -> dict[str, Any]:
-        fs = _safe_fs(root)
+        fs = _safe_fs(context.project_root)
         original = fs.read_text(path_value, max_bytes=_MAX_FILE_BYTES)
-        if start_line < 1:
-            raise ToolError("start_line must be >= 1")
-        if end_line < start_line - 1:
-            raise ToolError("end_line must be >= start_line - 1")
-        lines = original.splitlines(keepends=True)
-        total = len(lines)
-        if end_line == start_line - 1:
-            # Insertion before start_line; the insertion point may sit just past
-            # the last line.
-            if start_line > total + 1:
-                raise ToolError("Insertion point is outside the file")
-            start_idx = start_line - 1
-            end_idx = start_line - 1
-            # Insertion after the last line of a file without a trailing
-            # newline must separate the new text onto its own line.
-            if start_line == total + 1 and total > 0 and not lines[-1].endswith("\n"):
-                new_text = "\n" + new_text
-        else:
-            if end_line > total:
-                raise ToolError("end_line is outside the file")
-            start_idx = start_line - 1
-            end_idx = end_line
-        replaced_text = "".join(lines[start_idx:end_idx])
-        if expected_old_text is not None and replaced_text != expected_old_text:
-            raise ToolError("expected_old_text does not match the current lines")
-        new_content = "".join(lines[:start_idx]) + new_text + "".join(lines[end_idx:])
+        context.verify_sources([original])
+        new_content, replaced, inserted = preview_lines(
+            original, start_line, end_line, new_text, expected_old_text
+        )
         # Single atomic pass: replace_if_unchanged re-reads the file and
         # verifies its content still matches `original`, closing the TOCTOU
         # window between this first read and the write (and supporting empty
@@ -424,8 +436,8 @@ class EditByLinesTool(Tool):
         relative = fs.replace_if_unchanged(path_value, original, new_content)
         return {
             "path": str(relative),
-            "replaced_lines": end_idx - start_idx,
-            "inserted_lines": len(new_text.splitlines()),
+            "replaced_lines": replaced,
+            "inserted_lines": inserted,
         }
 
 
