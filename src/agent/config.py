@@ -134,6 +134,7 @@ class Settings(BaseSettings):
     shell_sandbox: Literal["off", "auto", "required"] = "off"
     shell_sandbox_network: bool = False
     autonomy_test_images: dict[str, str] = Field(default_factory=dict)
+    autonomy_python_envs: dict[str, Path] = Field(default_factory=dict)
     shell_sandbox_read_paths: list[str] = Field(default_factory=list)
     network_allowlist: list[str] = Field(default_factory=list)
     http_max_response_bytes: int = Field(default=1_000_000, ge=1024, le=20_000_000)

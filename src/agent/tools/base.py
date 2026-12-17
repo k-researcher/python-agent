@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,11 @@ SpawnChildCallback = Callable[[str, str, bool, str | None], Awaitable[dict[str, 
 PostMessageCallback = Callable[[str, str], Awaitable[dict[str, Any]]]
 
 
+def source_digest(text: str | None) -> bytes:
+    """Distinguish an absent file from an empty one in a change preview."""
+    return b"new" if text is None else hashlib.sha256(text.encode()).digest()
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     session_id: str
@@ -37,6 +43,18 @@ class ToolContext:
     post_message: PostMessageCallback | None = None
     create_only: bool = False
     test_image: str | None = None
+    isolated_commands: bool = False
+    python_env: Path | None = None
+    reviewed_version: str | None = None
+
+    def verify_sources(self, texts: Iterable[str | None]) -> None:
+        if not self.reviewed_version:
+            return
+        digest = hashlib.sha256()
+        for text in texts:
+            digest.update(source_digest(text))
+        if digest.hexdigest() != self.reviewed_version:
+            raise ToolError("Файлы изменились после проверки. Прочитайте их заново.")
 
 
 class Tool(ABC):

@@ -156,13 +156,15 @@ class RunChecksTool(Tool):
     """Run project lint and typecheck commands."""
 
     name = "run_checks"
-    description = "Run lint and typecheck, or kind=test in the configured isolated test image."
+    description = (
+        "Run lint or typecheck. Use test for the configured image or isolated Python environment."
+    )
     risk_level = RiskLevel.process_execution
     allowed_modes = frozenset({"dev"})
     input_schema = {
         "type": "object",
         "properties": {
-            "kind": {"type": "string", "enum": ["lint", "typecheck", "all", "test"]},
+            "kind": {"type": "string", "enum": ["lint", "typecheck", "all", "test", "build"]},
         },
         "required": ["kind"],
         "additionalProperties": False,
@@ -173,13 +175,22 @@ class RunChecksTool(Tool):
 
     async def execute(self, context: ToolContext, arguments: dict[str, Any]) -> dict[str, Any]:
         kind = str(arguments["kind"])
-        if kind == "test":
+        if kind == "test" and (context.test_image or not context.python_env):
             from agent.isolated_checks import test_project
 
             return await test_project(context)
-        checks = detect_checks(context.project_root)
-        if kind != "all":
-            checks = [check for check in checks if check.kind == kind]
+        if kind == "build":
+            # The copy has no dependencies: a trusted Node environment is not connected yet.
+            raise ToolError(
+                "Сборка недоступна: в одноразовой копии нет зависимостей Node. "
+                "Сообщите владельцу, что для сборки нужно подключить окружение Node."
+            )
+        elif kind == "test":
+            checks = [CheckCommand(kind, (".venv/bin/python", "-m", "pytest"), "isolated tests")]
+        else:
+            checks = detect_checks(context.project_root)
+            if kind != "all":
+                checks = [check for check in checks if check.kind == kind]
         if not checks:
             raise ToolError("No project check commands were detected for the requested kind")
 
@@ -197,4 +208,6 @@ class RunChecksTool(Tool):
                     "truncated": result["truncated"],
                 }
             )
+        if context.isolated_commands:
+            return {"results": results, "workspace": "disposable_copy"}
         return {"results": results}

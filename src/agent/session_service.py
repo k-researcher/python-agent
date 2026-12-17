@@ -57,6 +57,16 @@ async def session_prompt(
         f"\n\nДата и время создания сессии: {_session_created_at_iso(created_at)}\n"
         f"Семейство ОС сервера: {platform.system()}"
     )
+    if (project.autonomy or {}).get("enabled"):
+        system_prompt += (
+            "\n\nВ проекте включён автономный режим. Используй search_files, read_many и "
+            "инструменты git для чтения. Файлы меняй и удаляй только файловыми инструментами: "
+            "команды терминала проект не меняют. Команды с "
+            "workspace=disposable_copy видят отдельную копию исходников на один запуск. "
+            "Их файлы не сохраняются. Для тестов предпочитай run_checks с kind=test. "
+            "Если средство недоступно, выбери допустимый способ проверки. Не повторяй "
+            "отклонённое действие. Выполни независимые части задачи и объясни ограничение."
+        )
     skills = await project_skill_set(db, settings, project)
     section = skill_prompt_section(skills)
     if section:
