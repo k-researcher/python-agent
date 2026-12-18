@@ -6,8 +6,10 @@ import asyncio
 import io
 import os
 import re
+import sys
 import tarfile
 import tempfile
+import venv
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -15,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from agent.redaction import redact_project_text
 from agent.safe_fs import project_fs
 from agent.sandbox import SandboxUnavailableError, available, session_temp_dir
 from agent.security import restricted_path
@@ -72,7 +75,7 @@ def snapshot(root: Path) -> bytes:
     return output.getvalue()
 
 
-def _copy_sources(root: Path, work: Path) -> None:
+def _copy_sources(root: Path, work: Path, *, clean_python: bool = False) -> None:
     work.mkdir(mode=0o700)
     for relative, data, mode in _sources(root):
         dest = work / relative
@@ -80,10 +83,23 @@ def _copy_sources(root: Path, work: Path) -> None:
         with dest.open("xb") as stream:
             stream.write(data)
         dest.chmod(mode)
+    if clean_python:
+        # No pip, project binaries, activation hooks or paths from the original venv.
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(work / ".venv")
+
+
+def python_command(program: str) -> bool:
+    """Recognize the Python entry points that a fresh venv can actually provide."""
+    path = Path(program)
+    return path.parent in (Path("."), Path(".venv/bin")) and path.name in {
+        "python",
+        "python3",
+        f"python{sys.version_info.major}.{sys.version_info.minor}",
+    }
 
 
 @asynccontextmanager
-async def command_copy(context: ToolContext) -> AsyncIterator[ToolContext]:
+async def command_copy(context: ToolContext, *, python: bool = False) -> AsyncIterator[ToolContext]:
     """Only the disposable copy and its private scratch directory are writable."""
     policy = context.sandbox
     if not policy or policy.temp_root is None or not available():
@@ -98,7 +114,11 @@ async def command_copy(context: ToolContext) -> AsyncIterator[ToolContext]:
         raise ToolError(str(exc)) from exc
     with tempfile.TemporaryDirectory(dir=parent, prefix="check-") as tmp:
         work = Path(tmp) / "project"
-        task = asyncio.create_task(asyncio.to_thread(_copy_sources, root, work))
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                _copy_sources, root, work, clean_python=python and context.python_env is None
+            )
+        )
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -131,7 +151,13 @@ async def command_copy(context: ToolContext) -> AsyncIterator[ToolContext]:
             hidden_project=root,
             runtime_read_paths=runtime,
         )
-        yield replace(context, project_root=work, sandbox=isolated, isolated_commands=False)
+        yield replace(
+            context,
+            project_root=work,
+            sandbox=isolated,
+            isolated_commands=False,
+            python_env=work / ".venv" if python or env is not None else None,
+        )
 
 
 async def test_project(context: ToolContext) -> dict[str, Any]:
@@ -194,7 +220,7 @@ async def test_project(context: ToolContext) -> dict[str, Any]:
             {
                 "kind": "test",
                 "exit_code": proc.returncode,
-                "stdout": result.decode(errors="replace"),
+                "stdout": redact_project_text(result.decode(errors="replace")),
                 "stderr": "",
                 "truncated": False,
             }

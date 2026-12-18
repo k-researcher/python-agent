@@ -7,6 +7,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from agent.redaction import redact_project_text
 from agent.sandbox import SandboxUnavailableError
 from agent.sandbox import prepare as prepare_sandbox
 from agent.security import is_sensitive_path as sensitive
@@ -160,12 +161,12 @@ async def _run_git(context: ToolContext, args: list[str], timeout: int = 60) -> 
     stdout, stdout_truncated = stdout_result
     stderr, stderr_truncated = stderr_result
     if process.returncode != 0 and not killed_for_output:
-        err_msg = stderr.decode(errors="replace")[:500]
+        err_msg = redact_project_text(stderr.decode(errors="replace"))[:500]
         raise ToolError(f"Git error: {err_msg or 'command failed'}")
 
     return {
-        "stdout": stdout.decode(errors="replace"),
-        "stderr": stderr.decode(errors="replace"),
+        "stdout": redact_project_text(stdout.decode(errors="replace")),
+        "stderr": redact_project_text(stderr.decode(errors="replace")),
         "truncated": stdout_truncated or stderr_truncated,
     }
 

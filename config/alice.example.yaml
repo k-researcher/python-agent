@@ -1,0 +1,31 @@
+# Yandex AI Studio. Ключ и идентификатор каталога задаются вне этого файла.
+providers:
+  yandex:
+    kind: openai
+    base_url: https://ai.api.cloud.yandex.net/v1
+    auth:
+      type: header_key
+      key_env: YANDEX_API_KEY
+      prefix: "Api-Key "
+    headers:
+      OpenAI-Project: "${YANDEX_FOLDER_ID}"
+      x-data-logging-enabled: "false"
+    model_template: "gpt://${YANDEX_FOLDER_ID}/{model}"
+    # Включайте только для цепочки Минцифры. Заменяет стандартные корни для yandex.
+    # ca_bundle: config/certs/russian_trusted_ca.pem
+
+models:
+  alice:
+    provider: yandex
+    model: aliceai-llm
+    context_window: 131072
+    max_tokens: 8192
+  alice-flash:
+    provider: yandex
+    model: aliceai-llm-flash
+    context_window: 65536
+    max_tokens: 8192
+
+# В действующей конфигурации сохраните свой routing.
+routing:
+  default: alice

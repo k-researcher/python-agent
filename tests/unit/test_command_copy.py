@@ -4,6 +4,7 @@ import dataclasses
 import os
 import shlex
 import sys
+import venv
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,53 @@ def test_terminal_deletion_is_refused_before_any_command(context, monkeypatch):
         Rules(enabled=True, blocked_programs=["rm"]), project, "shell", args, risk.value, "s", "c"
     )
     assert blocked["rule"] == "blocked_programs" and blocked["decision"] == "deny"
+
+
+@pytest.mark.skipif(not sandbox.available(), reason="macOS sandbox required")
+@pytest.mark.parametrize("command", [".venv/bin/python", "python3"])
+async def test_clean_python_never_runs_the_original_venv(context, command):
+    root = context.project_root
+    original = root / ".venv"
+    (original / "bin").mkdir(parents=True)
+    fake = original / "bin/python"
+    fake.write_text("#!/bin/sh\necho ORIGINAL\n")
+    fake.chmod(0o700)
+    (original / "pyvenv.cfg").write_text("include-system-site-packages = true\n")
+    (root / "local_module.py").write_text("ANSWER = 42\n")
+    script = """
+import os, sys, local_module, importlib.util
+from pathlib import Path
+assert Path(sys.prefix) == Path.cwd() / '.venv' == Path(os.environ['VIRTUAL_ENV'])
+assert not importlib.util.find_spec('pip')
+print(local_module.ANSWER)
+"""
+    result = await ShellTool().execute(context, {"command": shlex.join([command, "-c", script])})
+    assert result["exit_code"] == 0, result
+    assert result["stdout"].strip() == "42"
+    assert result["python_environment"] == "stdlib"
+    assert fake.read_text() == "#!/bin/sh\necho ORIGINAL\n"
+    assert not (root / "__pycache__").exists()
+
+
+@pytest.mark.skipif(not sandbox.available(), reason="macOS sandbox required")
+async def test_configured_dependencies_take_priority_and_are_read_only(context):
+    trusted = context.project_root.parent / "trusted"
+    venv.EnvBuilder(symlinks=True, with_pip=False).create(trusted)
+    packages = next(trusted.glob("lib/python*/site-packages"))
+    marker = packages / "only_in_trusted.py"
+    marker.write_text("VALUE = 123\n")
+    command = "python3 -c 'import only_in_trusted as dep; print(dep.VALUE)'"
+    result = await ShellTool().execute(context, {"command": command})
+    assert result["exit_code"] != 0 and "AGENT_AUTONOMY_PYTHON_ENVS" in result["hint"]
+    context = dataclasses.replace(context, python_env=trusted)
+    result = await ShellTool().execute(context, {"command": command})
+    assert result["python_environment"] == "configured"
+    assert result["stdout"].strip() == "123"
+    result = await ShellTool().execute(
+        context, {"command": "python3 -c 'import only_in_trusted as m; open(m.__file__, \"w\")'"}
+    )
+    assert result["exit_code"] != 0
+    assert marker.read_text() == "VALUE = 123\n"
 
 
 @pytest.mark.skipif(not sandbox.available(), reason="macOS sandbox required")
