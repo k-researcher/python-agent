@@ -249,6 +249,42 @@ def tool_results(client, sid: str) -> list[dict]:
     return [json.loads(item["content"]) for item in messages if item["role"] == "tool"]
 
 
+def test_read_tools_mask_secrets_before_history_and_model_input(tmp_path, monkeypatch):
+    original = "DATABASE_URL = 'postgresql://local:private_marker@db.invalid/test'\n"
+    path = tmp_path / "settings.py"
+    path.write_text(original)
+
+    class InspectMessages(Scenario):
+        seen = 0
+
+        async def chat(self, messages, *args, **kwargs):
+            for message in messages:
+                if message["role"] == "tool":
+                    self.seen += 1
+                    assert "private_marker" not in message["content"]
+                    assert "[REDACTED]" in message["content"]
+            return await super().chat(messages, *args, **kwargs)
+
+    model = InspectMessages(
+        ("read_file", {"path": path.name}),
+        ("read_many", {"paths": [path.name]}),
+        ("search_files", {"pattern": "DATABASE_URL"}),
+    )
+    monkeypatch.setattr(supervisor, "llm", model)
+    with authed_client() as client:
+        pid, url = project(client, tmp_path)
+        client.put(url, json={"enabled": True}).raise_for_status()
+        sid = start(client, pid)
+        wait_for_status(client, sid, "completed")
+        results = tool_results(client, sid)
+        assert len(results) == 3 and model.seen >= 3
+        for result in results:
+            assert result["success"] and "[REDACTED]" in str(result)
+            assert "private_marker" not in str(result)
+        assert client.get(f"/api/sessions/{sid}/approvals?pending_only=false").json() == []
+        assert path.read_text() == original
+
+
 @pytest.mark.skipif(not sandbox.available(), reason="macOS sandbox required")
 def test_development_runs_without_one_confirmation(tmp_path: Path, monkeypatch):
     """Search, diagnosis, an edit and tests pass in one session, with no approval at all."""

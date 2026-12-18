@@ -19,6 +19,7 @@ from agent.model_config import (
     OAuthAuthSpec,
     ReasoningSpec,
     ResolvedModel,
+    load_models,
 )
 from agent.provider_auth import AuthProvider, OAuthClientCredentials
 from agent.wire import body_sha256, build_wire_request, wire_version
@@ -160,6 +161,70 @@ async def test_legacy_bearer_key_is_sent_as_before() -> None:
     model = _model(api_key="legacy-key")
     await _client(model, llm).send(_request(model))
     assert seen[0].headers["authorization"] == "Bearer legacy-key"
+
+
+ALICE_CATALOG = Path(__file__).resolve().parents[2] / "config/alice.example.yaml"
+
+
+@pytest.mark.parametrize("profile", ["alice", "alice-flash"])
+async def test_alice_catalog_uses_the_standard_chat_transport(profile: str) -> None:
+    env = {"YANDEX_API_KEY": AUTH_KEY, "YANDEX_FOLDER_ID": "test-folder"}
+    model = load_models(ALICE_CATALOG, env, None).get(profile)
+    assert model.configured and model.ca_bundle is None
+    seen: list[httpx.Request] = []
+
+    def llm(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_ok())
+
+    client = _client(model, llm)
+    try:
+        await client.send(_request(model, tools=True))
+    finally:
+        await client.aclose()
+    [request] = seen
+    assert str(request.url) == "https://ai.api.cloud.yandex.net/v1/chat/completions"
+    assert request.headers["authorization"] == f"Api-Key {AUTH_KEY}"
+    assert request.headers["openai-project"] == "test-folder"
+    assert request.headers["x-data-logging-enabled"] == "false"
+    assert AUTH_KEY.encode() not in request.content
+    data = json.loads(request.content)
+    suffix = "-flash" if profile == "alice-flash" else ""
+    assert data["model"] == f"gpt://test-folder/aliceai-llm{suffix}"
+    assert data["tools"][0]["function"]["name"] == "read_file"
+    assert "reasoning_effort" not in data
+
+
+@pytest.mark.parametrize("missing", ["YANDEX_API_KEY", "YANDEX_FOLDER_ID"])
+def test_alice_catalog_requires_key_and_folder(missing: str) -> None:
+    env = {"YANDEX_API_KEY": AUTH_KEY, "YANDEX_FOLDER_ID": "test-folder"}
+    del env[missing]
+    assert not load_models(ALICE_CATALOG, env, None).get("alice").configured
+
+
+async def test_alice_optional_bundle_keeps_tls_verification(tmp_path: Path) -> None:
+    import ssl
+
+    catalog = tmp_path / "models.yaml"
+    catalog.write_text(
+        ALICE_CATALOG.read_text(encoding="utf-8").replace("# ca_bundle:", "ca_bundle:"),
+        encoding="utf-8",
+    )
+    env = {"YANDEX_API_KEY": AUTH_KEY, "YANDEX_FOLDER_ID": "test-folder"}
+    selected = load_models(catalog, env, None).get("alice")
+    bundle = ALICE_CATALOG.parent / "certs/russian_trusted_ca.pem"
+    assert selected.ca_bundle == str(bundle)
+    client = LLMClient(selected)
+    try:
+        _, verify = await client.transport_settings()
+        assert isinstance(verify, ssl.SSLContext)
+        assert verify.check_hostname and verify.verify_mode == ssl.CERT_REQUIRED
+        assert verify.get_ca_certs(binary_form=True) == ssl.create_default_context(
+            cafile=str(bundle)
+        ).get_ca_certs(binary_form=True)
+    finally:
+        await client.aclose()
+    assert load_models(ALICE_CATALOG, env, None).get("alice").ca_bundle is None
 
 
 async def test_header_key_and_extra_headers_are_sent() -> None:

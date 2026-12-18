@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from agent.config import Settings
 from agent.modes import MODES
+from agent.redaction import redact_project_text
 from agent.security import PathGuard
 from agent.tools.base import RiskLevel, Tool, ToolContext, ToolError
 from agent.tools.network import pinned_client, validate_outbound_url
@@ -427,7 +428,10 @@ class ExcelReadTool(ExcelSheetsTool):
             min_col = int(arguments.get("min_col", 1))
             max_col = min(min_col + 99, int(arguments.get("max_col", 30)))
             rows = [
-                [cell.value for cell in row]
+                [
+                    redact_project_text(cell.value) if isinstance(cell.value, str) else cell.value
+                    for cell in row
+                ]
                 for row in workbook[sheet_name].iter_rows(
                     min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col
                 )

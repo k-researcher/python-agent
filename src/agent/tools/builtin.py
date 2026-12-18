@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import regex
 
+from agent.redaction import redact_project_text
 from agent.sandbox import SandboxUnavailableError
 from agent.sandbox import prepare as prepare_sandbox
 from agent.security import PathGuard, PathSecurityError, restricted_files, restricted_path
@@ -122,7 +123,7 @@ class ReadFileTool(Tool):
             )
         else:
             content = _read_text(path)
-        lines = content.splitlines()
+        lines = redact_project_text(content).splitlines()
         start = max(1, int(arguments.get("start_line", 1)))
         count = min(2000, max(1, int(arguments.get("max_lines", 500))))
         selected = lines[start - 1 : start - 1 + count]
@@ -180,7 +181,7 @@ class SearchFilesTool(Tool):
                     if restricted_files.get()
                     else path.read_text(encoding="utf-8")
                 )
-                for number, line in enumerate(content.splitlines(), 1):
+                for number, line in enumerate(redact_project_text(content).splitlines(), 1):
                     if pattern.search(line, timeout=0.05):
                         matches.append(
                             {
@@ -283,7 +284,7 @@ class ReadManyTool(Tool):
                 # The file layer validates the raw path first: platform name forms and
                 # link entries are refused before anything resolves the path. PathGuard
                 # afterwards only normalizes the display name of a validated path.
-                content = fs.read_text(value, max_bytes=MAX_TEXT_BYTES)
+                content = redact_project_text(fs.read_text(value, max_bytes=MAX_TEXT_BYTES))
                 path = guard.resolve(value)
                 relative = str(path.relative_to(project_root))
             except (ToolError, OSError, RuntimeError, ValueError) as exc:
@@ -500,18 +501,25 @@ class ShellTool(Tool):
                 output = json.dumps(await GitStatusTool().execute(context, {}), ensure_ascii=False)
             return {"stdout": output, "stderr": "", "exit_code": 0, "truncated": False}
         if context.isolated_commands:
-            from agent.isolated_checks import command_copy
-            from agent.redaction import redact
+            from agent.isolated_checks import command_copy, python_command
 
-            async with command_copy(context) as isolated:
+            python = python_command(command[0])
+            async with command_copy(context, python=python) as isolated:
                 result = await self._run(isolated, arguments, command)
             result["workspace"] = "disposable_copy"
-            # A URL can carry a password: it must not return from the copy.
-            credentials = regex.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@")
-            for key in ("stdout", "stderr"):
-                result[key] = redact(credentials.sub(r"\1[REDACTED]@", result[key]))
-            return result
-        return await self._run(context, arguments, command)
+            if python:
+                result["python_environment"] = "configured" if context.python_env else "stdlib"
+                if not context.python_env and "No module named" in result["stderr"]:
+                    result["hint"] = (
+                        "В копии доступна стандартная библиотека Python. Для сторонних пакетов "
+                        "нужно доверенное окружение AGENT_AUTONOMY_PYTHON_ENVS. "
+                        "По этой ошибке нельзя судить о зависимостях оригинала."
+                    )
+        else:
+            result = await self._run(context, arguments, command)
+        for key in ("stdout", "stderr"):
+            result[key] = redact_project_text(result[key])
+        return result
 
     async def _run(
         self, context: ToolContext, arguments: dict[str, Any], command: list[str]
@@ -549,6 +557,11 @@ class ShellTool(Tool):
                 prefix, overrides = sandboxed
                 command = [*prefix, *command]
                 safe_environment.update(overrides)
+                if context.sandbox.hidden_project is not None and context.python_env:
+                    safe_environment["VIRTUAL_ENV"] = str(context.python_env)
+                    safe_environment["PATH"] = (
+                        str(context.python_env / "bin") + os.pathsep + overrides["PATH"]
+                    )
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=context.project_root,
