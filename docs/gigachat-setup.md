@@ -156,6 +156,10 @@ GIGACHAT_AUTH_KEY=ваш_ключ
 
 ### Шаг 5. Добавьте GigaChat в `config/models.yaml`
 
+Для отдельного запуска с одной моделью задайте `AGENT_MODELS_FILE=config/gigachat.example.yaml`
+из корня проекта. Чтобы добавить GigaChat к другим моделям, перенесите из
+[готового примера](../config/gigachat.example.yaml) только два блока `sber` и сохраните свой `routing`.
+
 1. Откройте `D:\python-agent\config\models.yaml` в Блокноте.
 2. В раздел `providers:` добавьте блок `sber`:
 

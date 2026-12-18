@@ -112,8 +112,9 @@ checkout и портом служебным файлом рядом с БД; п�
 
 ### Модели и провайдеры
 
-Подключение Сбера: [инструкция для GigaChat](docs/gigachat-setup.md) — облако на Windows
-и macOS, локальная модель на macOS.
+Для GigaChat от Сбера доступны [инструкция](docs/gigachat-setup.md) и
+[пример конфигурации облачного API](config/gigachat.example.yaml).
+В инструкции также описан запуск локальной модели на macOS.
 Подключение DeepSeek: [пошаговая инструкция](docs/deepseek-setup.md).
 Для Алисы AI через Yandex AI Studio доступны [инструкция](docs/alice-setup.md)
 и [готовая конфигурация](config/alice.example.yaml) с моделями Alice AI LLM и Flash.

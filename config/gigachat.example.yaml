@@ -1,0 +1,26 @@
+# Облачный GigaChat. Задайте GIGACHAT_AUTH_KEY вне файла, без префикса Basic.
+providers:
+  sber:
+    kind: openai
+    base_url: https://gigachat.devices.sberbank.ru/api/v1
+    dialect: functions
+    # Для OAuth и запросов к модели используются только корни Минцифры.
+    ca_bundle: config/certs/russian_trusted_ca.pem
+    auth:
+      type: oauth_client_credentials
+      token_url: https://ngw.devices.sberbank.ru:9443/api/v2/oauth
+      key_env: GIGACHAT_AUTH_KEY
+      # Для ИП и организаций укажите GIGACHAT_API_B2B или GIGACHAT_API_CORP по договору.
+      scope: GIGACHAT_API_PERS
+
+models:
+  sber:
+    provider: sber
+    model: GigaChat-2-Max
+    context_window: 32768
+    max_tokens: 4096
+    reasoning: {supported: false}
+
+# В действующей конфигурации сохраните свой routing.
+routing:
+  default: sber
