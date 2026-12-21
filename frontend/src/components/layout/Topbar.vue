@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from "vue";
-import { CloudOff, Loader, Moon, Search, Sun } from "lucide-vue-next";
+import { CloudOff, Leaf, Loader, Moon, Search, Sun } from "lucide-vue-next";
 
 const props = defineProps<{
+  theme?: "light" | "dark" | "mint";
   connection: "connecting" | "live" | "offline";
 }>();
+
+const themeLabel = computed(() => ({
+  light: "Светлая тема. Переключить на тёмную",
+  dark: "Тёмная тема. Переключить на «Мяту»",
+  mint: "Тема «Мята». Переключить на светлую",
+})[props.theme ?? "light"]);
 
 const emit = defineEmits<{
   search: [];
@@ -82,13 +89,14 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown));
     <button
       type="button"
       class="topbar__theme"
-      aria-label="Переключить тему"
-      title="Переключить тему"
+      :aria-label="themeLabel"
+      :title="themeLabel"
       data-theme-toggle
       @click="emit('toggleTheme')"
     >
-      <Sun :size="16" aria-hidden="true" />
-      <Moon :size="16" aria-hidden="true" />
+      <Leaf v-if="theme === 'mint'" :size="17" aria-hidden="true" />
+      <Moon v-else-if="theme === 'dark'" :size="17" aria-hidden="true" />
+      <Sun v-else :size="17" aria-hidden="true" />
     </button>
   </header>
 </template>
@@ -186,6 +194,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown));
 }
 
 .topbar__theme {
+  justify-content: center;
+  min-width: 40px;
+  min-height: 40px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -198,14 +209,6 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown));
 
 .topbar__theme:hover {
   color: var(--text);
-}
-
-.topbar__theme .lucide-sun {
-  display: inline;
-}
-
-.topbar__theme .lucide-moon {
-  display: none;
 }
 
 @media (max-width: 760px) {

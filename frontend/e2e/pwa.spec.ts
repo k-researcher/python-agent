@@ -72,5 +72,5 @@ test("the window color follows the theme switch", async ({ page }, info) => {
   const after = await color();
   expect(after.content).toBe(after.background);
   expect(after.content).not.toBe(before.content);
-  expect(themeOf(info)).toMatch(/light|dark/);
+  expect(themeOf(info)).toMatch(/light|dark|mint/);
 });

@@ -45,18 +45,19 @@ const shellNotice = ref("");
 // Theme (light by default; preference in localStorage with guarded reads)
 // ---------------------------------------------------------------------------
 
+type Theme = "light" | "dark" | "mint";
 const THEME_KEY = "agent:theme";
 
-function readStoredTheme(): "light" | "dark" {
+function readStoredTheme(): Theme {
   try {
     const saved = window.localStorage.getItem(THEME_KEY);
-    return saved === "dark" ? "dark" : "light";
+    return saved === "dark" || saved === "mint" ? saved : "light";
   } catch {
     return "light";
   }
 }
 
-function writeStoredTheme(theme: "light" | "dark"): void {
+function writeStoredTheme(theme: Theme): void {
   try {
     window.localStorage.setItem(THEME_KEY, theme);
   } catch {
@@ -64,9 +65,9 @@ function writeStoredTheme(theme: "light" | "dark"): void {
   }
 }
 
-const theme = ref<"light" | "dark">(readStoredTheme());
+const theme = ref<Theme>(readStoredTheme());
 
-function applyTheme(t: "light" | "dark"): void {
+function applyTheme(t: Theme): void {
   document.documentElement.setAttribute("data-theme", t);
   syncThemeColor();
 }
@@ -77,7 +78,7 @@ onMounted(() => {
 });
 
 function toggleTheme(): void {
-  theme.value = theme.value === "dark" ? "light" : "dark";
+  theme.value = theme.value === "light" ? "dark" : theme.value === "dark" ? "mint" : "light";
   applyTheme(theme.value);
   writeStoredTheme(theme.value);
 }
@@ -466,6 +467,7 @@ onBeforeUnmount(() => {
     <template #topbar>
       <Topbar
         :connection="connection"
+        :theme="theme"
         @toggle-theme="toggleTheme"
         @search="() => {}"
       />
