@@ -249,6 +249,14 @@ async function onCreateProject(input: { name: string; rootPath: string }): Promi
   }
 }
 
+function onOpenTeam(): void {
+  const projectId = appStore.selectedProjectId;
+  if (!projectId) return;
+  sessionStore.close();
+  if (window.innerWidth <= 760) leftOpen.value = false;
+  void router.push({ name: "team", params: { projectId } });
+}
+
 function onNewSession(): void {
   sessionStore.close();
   if (window.innerWidth <= 760) leftOpen.value = false;
@@ -474,6 +482,9 @@ onBeforeUnmount(() => {
         @select-project="onSelectProject"
         @select-session="onSelectSession"
         @create-project="onCreateProject"
+        :team-enabled="appStore.config?.team_enabled"
+        :team-active="route.name === 'team'"
+        @open-team="onOpenTeam"
         @new-session="onNewSession"
         @open-settings="onOpenSettings"
         @sign-out="onSignOut"

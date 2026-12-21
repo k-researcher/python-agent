@@ -27,6 +27,8 @@ from agent.settings_api import router as settings_router
 from agent.skills_api import router as skills_router
 from agent.speech_api import router as speech_router
 from agent.speech_api import settings_router as speech_settings_router
+from agent.team_api import router as team_router
+from agent.team_runtime import recover_teams, shutdown_teams
 
 settings = get_settings()
 PROTECTED_PREFIXES = ("/api", "/docs", "/openapi.json", "/redoc")
@@ -52,6 +54,8 @@ async def announce_login_link() -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings.validate_runtime_security()
     await init_database()
+    if settings.execution_mode == "embedded":
+        await recover_teams()
     await broker.start(settings, listen=True)
     await announce_login_link()
     reconciler = (
@@ -63,6 +67,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if reconciler is not None:
             reconciler.cancel()
             await asyncio.gather(reconciler, return_exceptions=True)
+        await shutdown_teams()
         await supervisor.shutdown()
         await broker.stop()
 
@@ -84,11 +89,13 @@ async def browser_auth(request: Request, call_next: RequestResponseEndpoint) -> 
         )
     if not check.ok:
         return JSONResponse({"detail": check.detail}, status_code=check.status)
+    request.state.auth_id = check.auth.id_hash if check.auth else None
     request.state.actor_user_id = check.auth.user_id if check.auth is not None else None
     return await call_next(request)
 
 
 app.include_router(auth_router)
+app.include_router(team_router)
 app.include_router(autonomy_router)
 app.include_router(settings_router)
 app.include_router(speech_settings_router)

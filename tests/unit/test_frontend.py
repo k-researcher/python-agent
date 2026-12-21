@@ -27,6 +27,7 @@ APP_PATHS = [
     "settings/skills",
     "settings/mcp",
     "s/s1",
+    "team/p1",
     "s/6c7125ba-a565-439c-895d-590c31514f99",
 ]
 UNKNOWN_PATHS = [
@@ -35,6 +36,8 @@ UNKNOWN_PATHS = [
     "missing.css",
     "s/",
     "s/a/b",
+    "team/",
+    "team/a/b",
     "settings",
     "settings/x",
 ]

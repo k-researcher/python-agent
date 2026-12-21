@@ -65,6 +65,10 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: "/", name: "home", component: HomeView },
+    {
+      path: "/team/:projectId", name: "team", props: true,
+      component: () => import("./views/TeamView.vue"),
+    },
     { path: "/s/:id", name: "session", component: SessionView, props: true },
     { path: "/settings/models", name: "settings-models", component: SettingsModelsView },
     { path: "/settings/speech", name: "settings-speech", component: SettingsSpeechView },

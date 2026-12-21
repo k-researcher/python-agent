@@ -88,6 +88,8 @@ export interface ContextStats {
 }
 
 export interface PublicConfig {
+  team_enabled?: boolean;
+  models_checksum?: string;
   engine_profiles?: Array<{ id: string; status: "available" | "unavailable" }>;
   llm_configured: boolean;
   llm_model: string;
@@ -101,6 +103,8 @@ export interface PublicConfig {
   /** Money ceiling of one session in dollars; a model without a price cannot start under it. */
   session_cost_limit?: string | null;
   llm_profiles: Array<{
+    kind?: string;
+    team_dialogue_steps?: number;
     name: string;
     model: string;
     destination: string;
