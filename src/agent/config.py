@@ -96,7 +96,7 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8080
     database_url: str = f"sqlite+aiosqlite:///{PROJECT_ROOT / 'data' / 'agent.db'}"
-    team_enabled: bool = False
+    team_enabled: bool = True
     # "*" in an endpoint's list opts in current and future models at that exact URL.
     team_free_models: dict[str, list[str]] = Field(default_factory=dict)
     execution_mode: Literal["embedded", "redis"] = "embedded"

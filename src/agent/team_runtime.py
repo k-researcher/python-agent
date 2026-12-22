@@ -1,4 +1,4 @@
-"""Один встроенный исполнитель. Внешний запрос после сбоя не повторяем."""
+"""Один встроенный исполнитель. Повторяем только разрешённые шаги."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,10 +22,13 @@ from agent.database import session_factory
 from agent.model_config import SUPPORTED_TRANSPORTS, ResolvedModel, ResolvedModelRegistry
 from agent.model_registry import effective_registry
 from agent.models import AuthSession, Project, TeamRoom, User, utcnow
+from agent.team_changes import apply_change, prepare
 from agent.team_dialogue import EXCHANGE, Turn, dialogue, next_turn
+from agent.team_materials import Selection, evidence
 from agent.team_protocol import (
     MAX_QUESTIONS,
     MAX_ROUNDS,
+    CallError,
     Event,
     Role,
     Step,
@@ -99,8 +103,12 @@ def dialogue_limit(model: ResolvedModel) -> int:
     return limit if free_of_charge(model) else min(limit, 12)
 
 
-def step_limit(room: TeamRoom, models: dict[str, ResolvedModel]) -> int:
-    if not dialogue(room):
+def step_limit(room: TeamRoom, models: dict[str, ResolvedModel]) -> int | float:
+    if (getattr(room, "events", None) or [{}])[0].get("unlimited") and all(
+        free_of_charge(m) for m in models.values()
+    ):
+        return math.inf
+    if not dialogue(room) and not all(free_of_charge(m) for m in models.values()):
         return 6
     return min(dialogue_limit(m) for m in models.values())
 
@@ -142,7 +150,9 @@ def participants(
         raise TeamError("Лимиты сервера не позволяют запустить обсуждение.")
     result = {role: _checked(registry, room, role, revision) for role in room.profiles}
     required = len(result) + reserve(room) if dialogue(room) else 6
-    limit = min(settings.max_inference_steps, step_limit(room, result))
+    limit = step_limit(room, result)
+    if not math.isinf(limit):
+        limit = min(limit, settings.max_inference_steps)
     if limit < required:
         raise TeamError(f"Для этого состава нужно минимум {required} шагов. Доступно {limit}.")
     check = reviewer(room)
@@ -190,6 +200,77 @@ def consent_key(models: dict[str, ResolvedModel], room: TeamRoom | None = None) 
 
 class Finished(Exception):
     """Остановка, смена доступа или удаление проекта опередили ответ."""
+
+
+async def commit_changes(
+    db: AsyncSession, room: TeamRoom, draft: Event, manual: int | None = None
+) -> list[Event]:
+    """Run under the room version lock, after review or explicit confirmation."""
+    patches = draft.get("patches", [])
+    scope = room.events[0]
+    project = await db.get(Project, room.project_id)
+    if not project or not await allowed(db, room.owner, room.project_id):
+        raise Finished
+    roots = scope.get("roots")
+    if roots and roots[0] and roots[0] != project.root_path:
+        raise TeamError("Папка проекта изменилась.")
+    registry = await effective_registry(db, settings)
+    if room.revision != registry.checksum:
+        raise TeamError("Настройки изменились. Повторите разбор.")
+    results = []
+    for index, patch in enumerate(patches):
+        if manual is None and patch.get("access") != "auto":
+            continue
+        if manual is not None and index != manual:
+            continue
+        item = apply_change(scope, patch, list(registry.models.values()))
+        results.append({"index": index, "draft": draft["seq"], **item})
+    return results
+
+
+async def apply_reviewed(room: TeamRoom, draft_seq: int, index: int) -> None:
+    async with session_factory() as db, db.begin():
+        locked = await db.scalar(
+            update(TeamRoom)
+            .where(
+                TeamRoom.id == room.id,
+                TeamRoom.version == room.version,
+                TeamRoom.slot.is_(None),
+            )
+            .values(version=room.version + 1)
+            .returning(TeamRoom.id)
+        )
+        if not locked or room.status not in {"completed", "unverified"}:
+            raise Finished
+        draft = next((e for e in reversed(room.events) if e["kind"] in {"draft", "revision"}), None)
+        if (
+            not draft
+            or draft["seq"] != draft_seq
+            or draft.get("round", 1) != round_of(room)
+            or index >= len(draft.get("patches", []))
+            or "error" in draft["patches"][index]
+        ):
+            raise Finished
+        if any(
+            r["draft"] == draft_seq and r["index"] == index
+            for e in room.events
+            for r in e.get("applied", [])
+        ):
+            raise Finished
+        results = await commit_changes(db, room, draft, index)
+        entry = {
+            "seq": room.version + 1,
+            "at": utcnow().isoformat(),
+            "kind": "applied",
+            "role": "system",
+            "round": round_of(room),
+            "applied": results,
+            "text": results[0].get("error", "Правка применена."),
+        }
+        await db.execute(
+            update(TeamRoom).where(TeamRoom.id == room.id).values(events=[*room.events, entry])
+        )
+    notify(room.id)
 
 
 async def append(
@@ -276,6 +357,17 @@ async def append(
                     .values(**values)
                     .returning(TeamRoom.id)
                 )
+                if changed and event.get("verdict") == "accept" and terminal:
+                    draft = next(
+                        e for e in reversed(room.events) if e["kind"] in {"draft", "revision"}
+                    )
+                    if any(p.get("access") == "auto" for p in draft.get("patches", [])):
+                        entry["applied"] = await commit_changes(db, room, draft)
+                        await db.execute(
+                            update(TeamRoom)
+                            .where(TeamRoom.id == room_id)
+                            .values(events=[*room.events[:-1], entry])
+                        )
                 await db.commit()
             except IntegrityError:
                 await db.rollback()
@@ -302,7 +394,7 @@ async def interrupt(start: TeamRoom | None = None) -> None:
                     not live
                     or not live.slot
                     or any(
-                        e["seq"] > start.version and e["kind"] in {"followup", "question"}
+                        e["seq"] > start.version and e["kind"] in {"followup", "question", "resume"}
                         for e in live.events
                     )
                 ):
@@ -336,7 +428,7 @@ class InboxChanged(Exception):
 async def discuss(
     start: TeamRoom,
     invoke: Callable[[Step | Turn, TeamRoom], Coroutine[Any, Any, Event]],
-    turns: int,
+    turns: float,
 ) -> TeamRoom | None:
     active: dict[Role, asyncio.Task[Event]] = {}
     try:
@@ -351,7 +443,7 @@ async def discuss(
                 if not room or not room.slot or room.status != "dialogue":
                     raise Finished
             number = round_of(room)
-            used = sum(e["kind"] in EXCHANGE and e.get("round", 1) == number for e in room.events)
+            used = spent_steps(room)
             free = turns - used - len(active)
             pending = [
                 job
@@ -363,7 +455,7 @@ async def discuss(
             spoken = {e["role"] for e in room.events if e.get("round", 1) == number}
             pending.sort(key=lambda job: (job.role in spoken, job.question is None))
             capacity = min(free, settings.max_parallel_sessions - len(active))
-            for job in pending[: max(0, capacity)]:
+            for job in pending[: max(0, int(capacity))]:
                 active[job.role] = asyncio.create_task(invoke(job, room))
             if not active:
                 try:
@@ -405,22 +497,127 @@ async def discuss(
         await asyncio.gather(*active.values(), return_exceptions=True)
 
 
+def spent_steps(room: TeamRoom) -> int:
+    number = round_of(room)
+    calls = EXCHANGE | {
+        "analysis",
+        "challenge",
+        "draft",
+        "review",
+        "revision",
+        "recheck",
+        "attempt",
+        "inspection",
+    }
+    return sum(e["kind"] in calls and e.get("round", 1) == number for e in room.events)
+
+
+def resume_stage(room: TeamRoom) -> str:
+    number = round_of(room)
+    events = [e for e in room.events if e.get("round", 1) == number]
+    kinds = {e["kind"] for e in events}
+    if "handoff" not in kinds:
+        return "dialogue" if dialogue(room) else "parallel"
+    for e in reversed(events):
+        if e["kind"] in {"review", "recheck"}:
+            return "revision"
+        if e["kind"] in {"draft", "revision"}:
+            return "review" if e["kind"] == "draft" else "recheck"
+    return "draft"
+
+
 async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
     limit = step_limit(start, pinned)
+    used = spent_steps(start)
 
     async def turn(step: Step | Turn, snapshot: TeamRoom) -> Event:
-        async with session_factory() as db:
-            live = await db.get(TeamRoom, start.id)
-            if (
-                not live
-                or live.slot is None
-                or not await allowed(db, start.owner, start.project_id)
-            ):
-                raise Finished
-            current = participants(await effective_registry(db, settings), live)
-            if current != pinned or step_limit(live, current) != limit:
-                raise TeamError("Параметры участника изменились. Обсуждение прервано.")
-        return await consult(snapshot, step, pinned)
+        nonlocal used
+        attempt = 0
+        observations: list[Event] = []
+        roots = (snapshot.events or [{}])[0].get("roots", [])
+        remaining = (
+            reserve(start)
+            if isinstance(step, Turn)
+            else {
+                "analysis": 3,
+                "challenge": 3,
+                "draft": int(bool(reviewer(start))),
+                "revision": 1,
+            }.get(step, 0)
+        )
+        while True:
+            async with session_factory() as db:
+                live = await db.get(TeamRoom, start.id)
+                if (
+                    not live
+                    or live.slot is None
+                    or not await allowed(db, start.owner, start.project_id)
+                ):
+                    raise Finished
+                registry = await effective_registry(db, settings)
+                current = participants(registry, live)
+                if current != pinned or step_limit(live, current) != limit:
+                    raise TeamError("Параметры участника изменились. Обсуждение прервано.")
+                if roots and roots[0]:
+                    project = await db.get(Project, start.project_id)
+                    if not project or project.root_path != roots[0]:
+                        raise TeamError("Папка проекта изменилась. Начните новое обсуждение.")
+                all_models = list(registry.models.values())
+            if used >= limit:
+                raise TeamError("Достигнут предел шагов раунда. Нужен следующий раунд.")
+            used += 1
+            try:
+                event = await consult(
+                    snapshot,
+                    step,
+                    pinned,
+                    extended=bool(attempt),
+                    inspect=bool(roots) and used + remaining < limit,
+                    observations=observations[-4:],
+                )
+                if event["kind"] in {"draft", "revision"}:
+                    patches = await asyncio.to_thread(
+                        prepare, (snapshot.events or [{}])[0], event["text"], all_models
+                    )
+                    if patches:
+                        event["patches"] = patches
+                if event["kind"] != "inspection":
+                    return event
+                query = Selection(search=event["text"], line=event["line"])
+                if any(item["query"] == query.model_dump() for item in observations):
+                    raise TeamError("Участник повторяет тот же запрос к проекту. Уточните задачу.")
+                try:
+                    snippets = await asyncio.to_thread(evidence, roots, query, all_models)
+                except (ValueError, RuntimeError, OSError):
+                    raise TeamError("Папка недоступна. Проверьте подключённые каталоги.") from None
+                observations.append({"query": query.model_dump(), "results": snippets})
+                event["sources"] = [item["path"] for item in snippets]
+                await append(start.id, start.owner, event)
+                attempt = 0
+                continue
+            except CallError as error:
+                info = error.info
+                again = (
+                    not attempt
+                    and error.transient
+                    and used + remaining < limit
+                    and free_of_charge(pinned[info["participant"]])
+                )
+                await append(
+                    start.id,
+                    start.owner,
+                    {
+                        "role": "system",
+                        "kind": "attempt",
+                        **info,
+                        "text": str(error) + (" Повторяю этот шаг." if again else ""),
+                        "retrying": again,
+                    },
+                )
+                if not again:
+                    raise
+                attempt += 1
+                await asyncio.sleep(0.25)
 
     async def record(event: Event, status: str | None = None, *, end: bool = False) -> TeamRoom:
         return await append(start.id, start.owner, event, status=status, terminal=end)
@@ -428,30 +625,45 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
     async def opening(step: Step) -> None:
         await record(await turn(step, start))
 
-    if dialogue(start):
+    number = round_of(start)
+    done = {e["kind"]: e for e in start.events if e.get("round", 1) == number}
+    if "handoff" in done:
+        snapshot = start
+    elif dialogue(start):
         combined = await discuss(start, turn, limit - reserve(start))
         if combined is None or not writer(start):
             return
         snapshot = combined
     else:
         async with asyncio.TaskGroup() as group:
-            group.create_task(opening("analysis"))
-            group.create_task(opening("challenge"))
-
+            if "analysis" not in done:
+                group.create_task(opening("analysis"))
+            if "challenge" not in done:
+                group.create_task(opening("challenge"))
         snapshot = await record(
             {"kind": "handoff", "role": "system", "text": "Ведущий получил материалы."}, "draft"
         )
     if not reviewer(start):
         await record(await turn("draft", snapshot), "unverified", end=True)
         return
-    passes: list[tuple[Step, Step]] = [("draft", "review"), ("revision", "recheck")]
-    for draft, check in passes:
-        snapshot = await record(await turn(draft, snapshot), check)
+    while True:
+        stage = resume_stage(snapshot)
+        if stage in {"draft", "revision"}:
+            check: Step = "review" if stage == "draft" else "recheck"
+            snapshot = await record(
+                await turn("draft" if stage == "draft" else "revision", snapshot), check
+            )
+        else:
+            check = "review" if stage == "review" else "recheck"
         review = await turn(check, snapshot)
         if review["verdict"] == "accept":
             await record(review, "completed", end=True)
             return
-        if review["verdict"] == "blocked" or check == "recheck":
+        if (
+            review["verdict"] == "blocked"
+            or limit - used < 2
+            or (check == "recheck" and not all(free_of_charge(m) for m in pinned.values()))
+        ):
             await record(review, "blocked", end=True)
             return
         snapshot = await record(review, "revision")

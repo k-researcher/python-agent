@@ -342,7 +342,7 @@ def test_failed_question_keeps_the_verified_result(dialog, tmp_path, monkeypatch
         assert (
             result["events"][-2]["kind"] == "question" and result["events"][-1]["kind"] == "error"
         )
-        assert "законченный текстовый ответ" in result["events"][-1]["text"]
+        assert "Критик · c — получен пустой ответ" in result["events"][-1]["text"]
         dialog.refuse = False
         monkeypatch.setattr(team_protocol, "estimate_wire", lambda request: 10**9)
         assert (
@@ -352,7 +352,8 @@ def test_failed_question_keeps_the_verified_result(dialog, tmp_path, monkeypatch
         result = finish(client, path)
         assert result["status"] == "completed"
         assert (
-            result["events"][-1]["text"] == "Переписка не помещается в контекст выбранной модели."
+            result["events"][-1]["text"]
+            == "Критик · c — недостаточно контекста. Уменьшите объём материалов."
         )
         assert [step for _, step, _ in dialog.steps[4:]] == ["question"]
 

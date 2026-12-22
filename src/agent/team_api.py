@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import math
+from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from agent.attachments import check_files, compose
 from agent.database import session_factory
+from agent.model_config import ResolvedModel
 from agent.model_registry import effective_registry
-from agent.models import TeamRoom
+from agent.models import Project, TeamRoom
+from agent.schemas import AttachmentIn
+from agent.team_attachments import Upload, preview_upload
 from agent.team_dialogue import dialogue
+from agent.team_materials import Excerpt, Selection, collect, directory, evidence, masked
 from agent.team_protocol import (
     MAX_QUESTIONS,
     MAX_ROUNDS,
@@ -37,15 +46,20 @@ from agent.team_runtime import (
     InboxChanged,
     allowed,
     append,
+    apply_reviewed,
     consent_key,
     launch,
     launch_answer,
     participant,
     participants,
+    resume_stage,
     running,
     settings,
+    spent_steps,
     step_limit,
 )
+from agent.tools.base import ToolContext, ToolError
+from agent.tools.web_fetch import WebFetchTool
 
 
 async def access(request: Request, project_id: str, response: Response) -> str:
@@ -59,6 +73,101 @@ async def access(request: Request, project_id: str, response: Response) -> str:
 
 Owner = Annotated[str, Depends(access)]
 router = APIRouter(prefix="/api/projects/{project_id}/team")
+
+
+@router.post("/materials")
+async def materials(project_id: str, payload: Selection, owner: Owner) -> list[Excerpt]:
+    async with session_factory() as db:
+        project = await db.get(Project, project_id)
+        if not project:
+            raise HTTPException(404, "Проект недоступен.")
+        models = list((await effective_registry(db, settings)).models.values())
+        root = Path(project.root_path)
+    try:
+        result = await asyncio.to_thread(collect, root, payload, models)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(409, "Каталог проекта недоступен. Проверьте путь.") from None
+    async with session_factory() as db:
+        if not await allowed(db, owner, project_id):
+            raise HTTPException(404, "Проект недоступен.")
+    return result
+
+
+class Source(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    value: str = Field(min_length=1, max_length=2048)
+
+
+@router.post("/directory")
+async def folder(project_id: str, payload: Source, owner: Owner) -> dict[str, str]:
+    try:
+        root = await asyncio.to_thread(directory, payload.value)
+    except (ValueError, OSError, RuntimeError):
+        raise HTTPException(
+            422, "Укажите доступную папку по абсолютному пути без символьных ссылок."
+        ) from None
+    return {"path": str(root)}
+
+
+@router.post("/link")
+async def link(project_id: str, payload: Source, owner: Owner) -> dict[str, str]:
+    async with session_factory() as db:
+        models = list((await effective_registry(db, settings)).models.values())
+        project = await db.get(Project, project_id)
+        if project is None:
+            raise HTTPException(404, "Проект недоступен.")
+    try:
+        url = urlsplit(payload.value)
+        if (
+            url.username is not None
+            or url.password is not None
+            or not url.hostname
+            or url.scheme not in {"http", "https"}
+            or masked(payload.value, models) != payload.value
+        ):
+            raise ValueError
+        if not settings.allow_network_tools:
+            return {
+                "name": url.hostname[:200],
+                "kind": "Только адрес · сеть выключена",
+                "text": url._replace(query="", fragment="").geturl(),
+            }
+        context = ToolContext(session_id=project_id, project_root=Path(project.root_path))
+        async with asyncio.timeout(20):
+            page = await WebFetchTool(settings).execute(
+                context, {"url": payload.value, "max_chars": 30000}
+            )
+        if not 200 <= page["status"] < 300 or not page["markdown"].strip():
+            raise ValueError
+        return {
+            "name": url.hostname[:200],
+            "kind": "Страница" + (" · фрагмент" if page["truncated"] else ""),
+            "text": masked(
+                url._replace(query="", fragment="").geturl() + "\n" + page["markdown"], models
+            ),
+        }
+    except (ValueError, ToolError, httpx.HTTPError, TimeoutError, OSError):
+        raise HTTPException(
+            422, "Не удалось прочитать страницу. Проверьте адрес и сетевые разрешения."
+        ) from None
+
+
+@router.post("/attachment")
+async def attachment(project_id: str, payload: Upload, owner: Owner) -> dict[str, str]:
+    async with session_factory() as db:
+        models = list((await effective_registry(db, settings)).models.values())
+    try:
+        return await asyncio.to_thread(preview_upload, payload, models)
+    except ValueError:
+        raise HTTPException(422, "Файл пуст, защищён или превышает 10 МБ.") from None
+
+
+def with_files(text: str, files: list[AttachmentIn], models: list[ResolvedModel]) -> str:
+    try:
+        check_files(files, 64000)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return sanitize(compose(text, files)[0], models)
 
 
 @router.get("/roles")
@@ -101,7 +210,23 @@ class Profiles(BaseModel):
     lead: str = Field(min_length=1, max_length=100)
 
 
-class StartBase(Command):
+class WithFiles(Command):
+    attachments: list[AttachmentIn] = Field(default_factory=list, max_length=10)
+
+
+ItemPath = Annotated[str, Field(min_length=1, max_length=2048)]
+
+
+Access = Literal["read", "review", "auto"]
+
+
+class StartBase(WithFiles):
+    unlimited: bool = False
+    project_context: bool = False
+    project_access: Access = "read"
+    directory_access: list[Access] = Field(default_factory=list, max_length=10)
+    copy_access: list[Access] = Field(default_factory=list, max_length=10)
+    directories: list[ItemPath] = Field(default_factory=list, max_length=10)
     goal: str = Field(min_length=1, max_length=4000)
     revision: str = Field(min_length=1, max_length=128)
     steps: int | None = Field(default=None, ge=1)
@@ -117,12 +242,17 @@ class DialogueStart(StartBase):
     lineup: Lineup
 
 
-class Consent(Command):
+class Consent(WithFiles):
     """A new run of an existing room: the user agrees once more to the destinations."""
 
     text: str = Field(min_length=1, max_length=4000)
     share: Literal[True]
     consent: str = Field(min_length=16, max_length=16)
+
+
+class Retry(Command):
+    consent: str = Field(min_length=16, max_length=16)
+    share: Literal[True]
 
 
 class Follow(Consent):
@@ -135,7 +265,7 @@ class Question(Consent):
     text: str = Field(min_length=1, max_length=2000)
 
 
-class Note(Command):
+class Note(WithFiles):
     to: str = Field(default="lead", min_length=1, max_length=32)
     text: str = Field(min_length=1, max_length=800)
 
@@ -154,7 +284,14 @@ def public(room: TeamRoom, extra: dict[str, Any] | None = None) -> dict[str, Any
         )
     events = []
     for event in reversed(room.events):
-        event = {k: v for k, v in event.items() if k != "lineup"}
+        event = {
+            k: v for k, v in event.items() if k not in {"lineup", "materials", "roots", "copies"}
+        }
+        if "patches" in event:
+            event["patches"] = [
+                {k: v for k, v in patch.items() if k not in {"change", "version"}}
+                for patch in event["patches"]
+            ]
         titles = names[event.get("round", 1)]
         if event["role"] in titles:
             event["title"] = titles[event["role"]]
@@ -167,6 +304,18 @@ def public(room: TeamRoom, extra: dict[str, Any] | None = None) -> dict[str, Any
     return {
         "id": room.id,
         "goal": room.goal,
+        "access": room.events[0].get("access", []) if room.events else [],
+        "copy_access": [item["access"] for item in room.events[0].get("copies", [])]
+        if room.events
+        else [],
+        "project_context": bool(room.events and room.events[0].get("roots", [""])[0]),
+        "directories": room.events[0].get("roots", [])[1:] if room.events else [],
+        "sources": [
+            e["path"]
+            for e in next(
+                (event["materials"] for event in reversed(room.events) if "materials" in event), []
+            )
+        ],
         "profiles": room.profiles,
         "lineup": team["selection"] if team else None,
         "titles": names[round_of(room)],
@@ -219,7 +368,21 @@ async def options(room: TeamRoom) -> dict[str, Any]:
         steps = step_limit(room, team)
     except TeamError as error:
         issues["team"] = str(error)
-    return {"consent": consent, "issues": issues, "steps": steps}
+    can_retry = (
+        room.status in {"error", "interrupted"}
+        and steps is not None
+        and room.revision == registry.checksum
+        and spent_steps(room) < steps
+        and not any(e.get("kind") == "question" for e in room.events[-1:])
+    )
+    unlimited = steps is not None and math.isinf(steps)
+    return {
+        "consent": consent,
+        "issues": issues,
+        "steps": None if unlimited else steps,
+        "unlimited": unlimited,
+        "can_retry": can_retry,
+    }
 
 
 def _questions(room: TeamRoom) -> int:
@@ -294,10 +457,73 @@ async def start(project_id: str, payload: Start | DialogueStart, owner: Owner) -
             room.events = []
         if isinstance(payload, DialogueStart):
             room.events[0]["lineup"] = await freeze(db, room, payload.lineup)
-        room.goal = sanitize(payload.goal, list(registry.models.values()))
+        models = list(registry.models.values())
+        room.goal = with_files(payload.goal, payload.attachments, models)
+        if (
+            payload.project_context
+            or payload.directories
+            or payload.unlimited
+            or payload.copy_access
+        ):
+            if (
+                payload.directory_access
+                and len(payload.directory_access) != len(payload.directories)
+            ) or (payload.copy_access and len(payload.copy_access) != len(payload.attachments)):
+                raise HTTPException(422, "Проверьте режимы доступа.")
+
+            project = await db.get(Project, project_id)
+            if not project:
+                raise HTTPException(404, "Проект недоступен.")
+            try:
+                roots = [project.root_path if payload.project_context else ""]
+                for item in payload.directories:
+                    path = str(await asyncio.to_thread(directory, item))
+                    if path in roots:
+                        raise HTTPException(422, "Эта папка уже подключена.")
+                    roots.append(path)
+                snippets = await asyncio.to_thread(
+                    evidence, roots, Selection(goal=payload.goal), models
+                )
+            except (OSError, RuntimeError, ValueError):
+                raise HTTPException(422, "Проверьте доступность и пути к папкам.") from None
+            if not room.events:
+                room.events = [
+                    {
+                        "seq": 1,
+                        "round": 1,
+                        "kind": "materials",
+                        "role": "system",
+                        "text": "Подключены папки для чтения.",
+                    }
+                ]
+            scope = room.events[0]
+            modes = [
+                payload.project_access if payload.project_context else "read",
+                *(payload.directory_access or ["read"] * len(payload.directories)),
+            ]
+            scope.update(
+                roots=roots if any(roots) else [],
+                materials=snippets,
+                unlimited=payload.unlimited,
+                access=modes,
+                copies=[
+                    dict(name=f.name, text=masked(f.text, models), access=mode)
+                    for f, mode in zip(
+                        payload.attachments,
+                        payload.copy_access or ["read"] * len(payload.attachments),
+                        strict=True,
+                    )
+                ],
+            )
+            if not any(roots):
+                scope.pop("roots")
+                if scope["kind"] == "materials":
+                    scope["text"] = "Настройки обсуждения сохранены."
         try:
             profiles = participants(registry, room)
-            if payload.steps is not None and payload.steps != step_limit(room, profiles):
+            if payload.unlimited != math.isinf(step_limit(room, profiles)) or (
+                payload.steps is not None and payload.steps != step_limit(room, profiles)
+            ):
                 raise TeamError("Лимит шагов изменился. Обновите страницу.")
         except TeamError as error:
             raise HTTPException(409, str(error)) from None
@@ -319,9 +545,13 @@ async def start(project_id: str, payload: Start | DialogueStart, owner: Owner) -
             if (
                 previous
                 and dialogue(previous) == dialogue(room)
+                and all(
+                    (previous.events or [{}])[0].get(k) == (room.events or [{}])[0].get(k)
+                    for k in ("roots", "copies", "access", "unlimited")
+                )
                 and (
                     not room.events
-                    or previous.events[0].get("lineup") == room.events[0].get("lineup")
+                    or (previous.events or [{}])[0].get("lineup") == room.events[0].get("lineup")
                 )
                 and (
                     previous.project_id,
@@ -370,7 +600,7 @@ async def note(project_id: str, room_id: str, payload: Note, owner: Owner) -> di
         "to": payload.to,
         "role": "user",
         "request_id": str(payload.request_id),
-        "text": sanitize(payload.text, list(registry.models.values())),
+        "text": with_files(payload.text, payload.attachments, list(registry.models.values())),
     }
     try:
         return public(await append(room_id, owner, event))
@@ -414,7 +644,7 @@ async def continue_room(
     room = await owned(project_id, owner, room_id)
     async with session_factory() as db:
         registry = await effective_registry(db, settings)
-    text = sanitize(payload.text, list(registry.models.values()))
+    text = with_files(payload.text, payload.attachments, list(registry.models.values()))
     replayed = await _replayed(
         room, "followup", str(payload.request_id), text, profiles=payload.profiles
     )
@@ -429,6 +659,19 @@ async def continue_room(
             raise TeamError(
                 "Адресаты изменились. Обновите обсуждение и подтвердите передачу ещё раз."
             )
+        roots = (room.events or [{}])[0].get("roots")
+        if roots:
+            async with session_factory() as db:
+                project = await db.get(Project, project_id)
+                if not project or (roots[0] and project.root_path != roots[0]):
+                    raise TeamError("Папка проекта изменилась. Начните новое обсуждение.")
+            try:
+                query = (room.goal.split("<attachment ", 1)[0] + " " + payload.text)[-4000:]
+                change["materials"] = await asyncio.to_thread(
+                    evidence, roots, Selection(goal=query), list(registry.models.values())
+                )
+            except (ValueError, OSError, RuntimeError):
+                raise TeamError("Проверьте доступ к подключённым папкам.") from None
         await append(
             room_id,
             owner,
@@ -461,13 +704,62 @@ async def continue_room(
     return public(room)
 
 
+class Apply(Command):
+    version: int = Field(ge=1)
+    draft: int = Field(ge=1)
+    index: int = Field(ge=0, le=9)
+
+
+@router.post("/{room_id}/apply")
+async def apply(project_id: str, room_id: str, payload: Apply, owner: Owner) -> dict[str, Any]:
+    room = await owned(project_id, owner, room_id)
+    try:
+        if room.version != payload.version:
+            raise Finished
+        await apply_reviewed(room, payload.draft, payload.index)
+    except (Finished, TeamError):
+        raise HTTPException(409, "Правка недоступна. Обновите обсуждение.") from None
+    return await current(await owned(project_id, owner, room_id))
+
+
+@router.post("/{room_id}/retry")
+async def retry(project_id: str, room_id: str, payload: Retry, owner: Owner) -> dict[str, Any]:
+    room = await owned(project_id, owner, room_id)
+    request_id = str(payload.request_id)
+    if any(e["kind"] == "resume" and e.get("request_id") == request_id for e in room.events):
+        return await current(room)
+    try:
+        async with session_factory() as db:
+            team = participants(await effective_registry(db, settings), room)
+        if (
+            room.status not in {"error", "interrupted"}
+            or spent_steps(room) >= step_limit(room, team)
+            or consent_key(team, room) != payload.consent
+            or (room.events and room.events[-1]["kind"] == "question")
+        ):
+            raise TeamError("Повтор недоступен. Обновите обсуждение.")
+        await append(
+            room.id,
+            owner,
+            {"role": "user", "kind": "resume", "text": "Повторить шаг", "request_id": request_id},
+            status=resume_stage(room),
+            resume=True,
+            expected=room.version,
+        )
+    except (Finished, InboxChanged, TeamError) as exc:
+        raise HTTPException(409, str(exc) or "Обновите обсуждение.") from None
+    room = await owned(project_id, owner, room_id)
+    launch(room, team)
+    return public(room)
+
+
 @router.post("/{room_id}/ask")
 async def ask(project_id: str, room_id: str, payload: Question, owner: Owner) -> dict[str, Any]:
     """One participant answers the user. The others are not called."""
     room = await owned(project_id, owner, room_id)
     async with session_factory() as db:
         registry = await effective_registry(db, settings)
-    text = sanitize(payload.text, list(registry.models.values()))
+    text = with_files(payload.text, payload.attachments, list(registry.models.values()))
     if (
         replayed := await _replayed(room, "question", str(payload.request_id), text, payload.role)
     ) is not None:
