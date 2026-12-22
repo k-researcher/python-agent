@@ -6,6 +6,7 @@ import json
 import re
 import time
 from dataclasses import replace
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -285,6 +286,60 @@ def messages(room: TeamRoom, step: Step) -> list[dict[str, Any]]:
     ]
 
 
+def retry_after(error: LLMError) -> int:
+    cause = error.__cause__
+    if not isinstance(cause, httpx.HTTPStatusError):
+        return 0
+    value = cause.response.headers.get("Retry-After", "").strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            return int(value) if len(value) <= 10 else 86401
+        return max(0, int(parsedate_to_datetime(value).timestamp() - time.time()) + 1)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
+def compact_history(data: Event) -> bool:
+    """Remove superseded dialogue only. Preserve the task, inputs and latest evidence."""
+    entries = data.get("context", [])
+    keep = []
+    seen = set()
+    for entry in reversed(entries):
+        key = (entry.get("author", entry.get("role")), entry["kind"])
+        if entry["kind"] in {
+            "share",
+            "ready",
+            "analysis",
+            "challenge",
+            "draft",
+            "revision",
+            "review",
+            "recheck",
+        }:
+            if key in seen:
+                continue
+            seen.add(key)
+        keep.append(entry)
+    if len(keep) == len(entries):
+        return False
+    data["context"] = keep[::-1]
+    return True
+
+
+def step_role(room: TeamRoom, step: Step | Turn) -> Role:
+    if not isinstance(step, str):
+        return step.role
+    if step in {"draft", "revision"}:
+        role = writer(room)
+    elif step in {"review", "recheck"}:
+        role = reviewer(room)
+    else:
+        role = ROLES[step]
+    if not role:
+        raise TeamError("Участник для этого действия не назначен.")
+    return role
+
+
 async def consult(
     room: TeamRoom,
     step: Step | Turn,
@@ -292,20 +347,14 @@ async def consult(
     *,
     role: Role | None = None,
     extended: bool = False,
+    guidance: str = "",
+    compact: bool = False,
     inspect: bool = False,
     observations: list[Event] | None = None,
 ) -> Event:
     """Make one call and return its event. The caller stores it or drops it."""
     if isinstance(step, str):
-        if not role:
-            if step in {"draft", "revision"}:
-                role = writer(room)
-            elif step in {"review", "recheck"}:
-                role = reviewer(room)
-            else:
-                role = ROLES[step]
-        if not role:
-            raise TeamError("Участник для этого действия не назначен.")
+        role = role or step_role(room, step)
         prompt = messages(room, step)
         team = lineup(room)
         if team:
@@ -328,6 +377,8 @@ async def consult(
             " Повтор этого шага. Соблюдай указанный формат, не используй разметку, "
             "цитаты и переносы строк. Кратко, не более двух предложений."
         )
+    if guidance:
+        prompt[0]["content"] += " " + guidance
     model = replace(models[role], max_retries=0)
     scope = room.events[0] if room.events else {}
     if step in ("draft", "revision", "review", "recheck"):
@@ -373,16 +424,27 @@ async def consult(
             "что просмотрел весь проект, изменил файлы или запускал тесты."
         )
     stage = step if isinstance(step, str) else ("peer_answer" if step.question else "dialogue")
-    prefix = f"{title(room, role)} · {room.profiles[role]} — "
+    prefix = f"{title(room, role)} · {model.id} — "
     # Reserve room for reasoning as well as the visible answer.
     cap = 8192 if extended or stage in ("draft", "revision") else 4096
     limit = min(model.max_tokens, cap)
     request = build_wire_request(
         model, prompt, [], reasoning_effort=None, max_tokens=limit, stream=False
     )
-    if materials or observations or scope.get("roots") or "participants" in data:
+    if compact:
+        compact_history(data)
+        materials = materials[: max(1, len(materials) // 2)]
+    if (
+        compact
+        or materials
+        or observations
+        or scope.get("roots")
+        or "participants" in data
+        or data.get("context")
+    ):
         while True:
-            data["project"] = materials
+            if scope.get("roots"):
+                data["project"] = materials
             prompt[1]["content"] = json.dumps(data, ensure_ascii=False)
             request = build_wire_request(
                 model, prompt, [], reasoning_effort=None, max_tokens=limit, stream=False
@@ -392,6 +454,8 @@ async def consult(
                 <= model.context_window
             ):
                 break
+            if compact_history(data):
+                continue
             if len(materials) > 1:
                 materials.pop()
             elif len(data.get("findings", [])) > 1:
@@ -412,7 +476,7 @@ async def consult(
         raise TeamError(prefix + "переписка не помещается в контекст модели.")
     info: Event = {
         "participant": role,
-        "profile": room.profiles[role],
+        "profile": model.id,
         "step": stage,
         "output_limit": limit,
     }
@@ -444,13 +508,39 @@ async def consult(
                 info["http_status"] = error.info.status
             if reason == "исчерпана квота":
                 code = "quota"
-            retryable = not error.started and code in ("timeout", "llm_inference_timeout")
+            retryable = (
+                not error.started
+                and code != "quota"
+                and error.info.status != 402
+                and (
+                    error.kind
+                    in {
+                        LLMErrorKind.timeout,
+                        LLMErrorKind.inference_timeout,
+                        LLMErrorKind.network,
+                        LLMErrorKind.empty_response,
+                        LLMErrorKind.rate_limit,
+                        LLMErrorKind.context_overflow,
+                        LLMErrorKind.invalid_response,
+                    }
+                    or error.info.status in (500, 502, 503, 504)
+                )
+            )
+            if retryable:
+                info["retry_after"] = retry_after(error)
+                if info["retry_after"] > 86400:
+                    retryable = False
+                    reason += ". Провайдер требует паузу больше суток"
             if isinstance(error.__cause__, httpx.ConnectTimeout):
                 code, reason = "connect_timeout", "истекло время подключения"
         elif isinstance(error, (TimeoutError, httpx.TimeoutException)):
             code, reason, retryable = "timeout", "истекло время ожидания ответа", True
         else:
-            code, reason, retryable = "network", "ошибка соединения", False
+            code, reason, retryable = (
+                "network",
+                "ошибка соединения",
+                isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)),
+            )
         raise failed(code, reason + ".", transient=retryable) from None
     finally:
         await client.aclose()
@@ -464,14 +554,14 @@ async def consult(
         raise failed(
             "length",
             f"достигнут лимит ответа ({limit} токенов). Не получен законченный текстовый ответ.",
-            transient=limit < min(8192, model.max_tokens, available),
+            transient=True,
         )
     if answer.tool_calls or answer.interrupted_tool_calls:
         raise failed("tools", "модель запросила недоступный инструмент.")
     if answer.finish_reason != "stop":
         raise failed("unfinished", "модель остановила генерацию.")
     if not answer.content or not answer.content.strip():
-        raise failed("empty", "получен пустой ответ.")
+        raise failed("empty", "получен пустой ответ.", transient=True)
     max_chars = 32000 if step in ("draft", "revision") else 12000
     if len(answer.content) > max_chars:
         raise failed("too_long", f"ответ превышает {max_chars} символов.")
@@ -480,6 +570,7 @@ async def consult(
     cost = exact_cost(usage, model.pricing)
     kind = "answer" if step == "question" else step
     event: Event = {
+        "profile": model.id,
         "elapsed_ms": round((time.monotonic() - started) * 1000),
         "cost_usd": str(cost) if cost is not None else None,
         "kind": kind,
@@ -505,7 +596,11 @@ async def consult(
         try:
             event.update(step.message(answer.content))
         except TeamError as exc:
-            raise failed("invalid_message", str(exc), transient=True) from None
+            raise failed(
+                "repetition" if "повторил" in str(exc) else "invalid_message",
+                str(exc),
+                transient=True,
+            ) from None
         event["text"] = sanitize(event["text"], participants)
     elif step in ("review", "recheck"):
         try:

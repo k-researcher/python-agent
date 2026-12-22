@@ -36,7 +36,7 @@ const labels: Record<string, string> = {
   analysis: "Предложение", challenge: "Независимая проверка", draft: "Первый вариант",
   revision: "Исправленный вариант", review: "Проверка", recheck: "Повторная проверка",
   note: "Уточнение для ведущего", followup: "Продолжение", handoff: "Передача материалов",
-  inspection:"Поиск по проекту", attempt:"Повтор запроса", resume:"Возобновление", applied:"Изменения",
+  inspection:"Поиск по проекту", attempt:"Восстановление", fallback:"Резервная модель", resume:"Возобновление", applied:"Изменения",
   stop: "Остановка", error: "Ошибка", ready: "Вывод", limit: "Лимит обсуждения",
 };
 const verdicts = { accept: "Принято", revise: "Нужна правка", blocked: "Нужны данные" };
@@ -75,6 +75,33 @@ function roster(profiles:Profiles, team?:Lineup|null) {
 }
 const members = computed(()=>room.value ? roster(room.value.profiles,room.value.lineup)
   : roster(picks.value,mode.value==="dialogue" ? lineup.value : null));
+const minutes = ref<number | null>(null);
+const retries = ref(2);
+const useFallback = ref(false);
+const fallback = ref<Record<string,string>>({});
+const allowFallback = ref(false);
+const chosenFallback = computed(() => Object.fromEntries(
+  Object.entries(fallback.value).filter(([,name])=>name && useFallback.value && unlimited.value)));
+const fallbackHosts = computed(()=>[...new Set(models.value.filter(m=>
+  Object.values(chosenFallback.value).includes(m.name)).map(m=>m.destination))]);
+const fallbackReady = computed(()=>!useFallback.value || !unlimited.value ||
+  (allowFallback.value && Object.keys(chosenFallback.value).length>0));
+function alternatives(id:string) {
+  const custom=mode.value==="dialogue";
+  const check=custom ? lineup.value.reviewer : "critic";
+  const independent=custom ? [lineup.value.writer] : ["analyst","lead"];
+  const excluded=members.value.filter(m=>m.id===id || (id===check && independent.includes(m.id))
+    || (independent.includes(id) && m.id===check));
+  return models.value.filter(m=>m.team_free && !excluded.some(other=>other.profile===m.name));
+}
+watch([picks,lineup,mode,models,()=>props.projectId],()=>{
+  useFallback.value=false;
+  fallback.value={};
+}, {deep:true});
+watch([useFallback,fallback,goal,include,files,access,minutes,retries],()=>{
+  allowFallback.value=false;
+}, {deep:true});
+watch([minutes,retries,useFallback,fallback,allowFallback],()=>{share.value=false;},{deep:true});
 function attachments(list:Source[]) {
   return list.filter(f=>!f.path).map(({name,text})=>({name,text}));
 }
@@ -194,16 +221,18 @@ function roleStatus(role: Role) {
 }
 
 async function start() {
-  if (preparing.value || !goal.value.trim() || !valid.value || !share.value) return;
+  if (!fallbackReady.value || preparing.value || !goal.value.trim() || !valid.value || !share.value) return;
   if (await send("start", {
     ...(mode.value === "dialogue" ? { lineup: lineup.value } : picks.value),
     mode: mode.value, steps: unlimited.value ? undefined : steps.value, unlimited: unlimited.value,
+    recovery:{minutes:minutes.value || null,retries:retries.value,
+      fallback:chosenFallback.value,allow_fallback:allowFallback.value && unlimited.value && useFallback.value},
     project_context:include.value, project_access:access.value,
     directories:files.value.filter(f=>f.path).map(f=>f.path),
     directory_access:files.value.filter(f=>f.path).map(f=>f.access),
     attachments:attachments(files.value),copy_access:files.value.filter(f=>!f.path).map(f=>f.access),
     goal: goal.value, revision: app.config?.models_checksum, share: true,
-  })) { goal.value = ""; files.value=[]; include.value=true; access.value="read"; }
+  })) { goal.value = ""; useFallback.value=false;fallback.value={};minutes.value=null;retries.value=2; files.value=[]; include.value=true; access.value="read"; }
 }
 
 function clarify() {
@@ -233,8 +262,16 @@ const changes = computed(() => roles.value
   .map(({ key, title }) => title + " · " + room.value?.profiles[key] + " → " + proposed.value[key]));
 const changed = computed(() => nextTeam.value
   ? JSON.stringify(nextTeam.value) !== JSON.stringify(room.value?.lineup) : changes.value.length > 0);
-const teamHosts = computed(() => [...new Set((nextTeam.value
-  ? nextTeam.value.members.map(m => m.profile) : Object.values(proposed.value)).map(host))]);
+const reserves = computed(() => {
+  const events = room.value?.events;
+  if (changed.value || !events || events.some(e=>e.previous_profiles)) return [];
+  return Object.values(events[0]?.recovery?.fallback ?? {});
+});
+const teamHosts = computed(() => {
+  const names = nextTeam.value
+    ? nextTeam.value.members.map(m => m.profile) : Object.values(proposed.value);
+  return [...new Set([...names,...reserves.value].map(host))];
+});
 const proposal = ref<Awaited<ReturnType<typeof preview>>>();
 const options = computed(() => changed.value ? proposal.value : room.value);
 watch(() => room.value, (current) => {
@@ -366,6 +403,41 @@ async function askParticipant() {
           <TeamInput :key="projectId" v-model="goal" v-model:files="files" :project-id="projectId"
                 :members="members" label="Общая задача" placeholder="Что проверить в проекте? Какой результат нужен?" :rows="2" :limit="4000"
                 @busy="preparing=$event" :project="project?.name" v-model:include="include" v-model:access="access"/>
+          <details class="recovery">
+            <summary>Время и восстановление</summary>
+            <div class="settings-row">
+              <label>Время обсуждения за раунд
+                <select v-model="minutes" class="ui-input">
+                  <option :value="null">{{ unlimited ? 'Без ограничения' : 'До 5 минут' }}</option>
+                  <option v-for="n of (unlimited ? [1,5,15,30,60,120,240] : [1,3])" :key="n" :value="n">{{ n }} мин</option>
+                </select>
+              </label>
+              <label>Повторы на той же модели
+                <select v-model="retries" class="ui-input">
+                  <option v-for="n of [0,1,2,3]" :key="n" :value="n">{{ n || 'Без повторов' }}</option>
+                </select>
+              </label>
+            </div>
+            <small>Действуют ограничения сервера. Автоповторы доступны бесплатным моделям.</small>
+            <template v-if="unlimited">
+              <label class="consent"><input v-model="useFallback" type="checkbox"/>Использовать резерв при временном сбое</label>
+              <template v-if="useFallback">
+                <label class="settings-row" v-for="m in members" :key="m.id">
+                  <span>{{ m.title }} · {{ m.profile }}</span>
+                  <select class="ui-input" :aria-label="'Резерв · '+m.title" :value="fallback[m.id] ?? ''"
+                    @change="fallback[m.id]=($event.target as HTMLSelectElement).value">
+                    <option value="">Без резерва</option>
+                    <option v-for="alt in alternatives(m.id)" :key="alt.name" :value="alt.name">{{ alt.name }}</option>
+                  </select>
+                </label>
+                <label v-if="fallbackHosts.length" class="consent">
+                  <input v-model="allowFallback" type="checkbox"/>
+                  Разрешаю передать материалы и историю роли выбранному резерву ({{ fallbackHosts.join(', ') }}).
+                </label>
+                <small v-else>Выберите резерв хотя бы для одного участника.</small>
+              </template>
+            </template>
+          </details>
           <p v-if="!models.length || (mode === 'structured' && models.length < 2)" role="status">
             {{ mode === 'structured' ? 'Для независимой проверки нужны две модели.' : 'Добавьте модель для диалога.' }}
             <RouterLink to="/settings/models">Настроить модели</RouterLink>
@@ -380,8 +452,8 @@ async function askParticipant() {
               ({{ destinations.join(", ") }}).<template v-if="!unlimited"> До {{ steps }} шагов за раунд.</template></span>
           </label>
           <footer>
-            <small>{{ unlimited ? "До готовности или остановки · бесплатный состав" : "Обсуждение можно остановить в любой момент." }}</small>
-            <button class="ui-btn ui-btn--filled" :disabled="preparing || loading || !share || !valid || !goal.trim()">
+            <small>{{ minutes ? "До "+minutes+" мин за раунд" : unlimited ? "До готовности или остановки · бесплатный состав" : "Обсуждение можно остановить в любой момент." }}</small>
+            <button class="ui-btn ui-btn--filled" :disabled="!fallbackReady || preparing || loading || !share || !valid || !goal.trim()">
               Начать обсуждение <ArrowRight :size="16" />
             </button>
           </footer>
@@ -447,6 +519,7 @@ async function askParticipant() {
           <section v-if="room.can_retry && !changed && room.consent?.team" class="compose">
             <label class="consent"><input v-model="retryShare" type="checkbox"/>
               Разрешаю повторить шаг с теми же материалами и участниками ({{ teamHosts.join(", ") }}).
+              <span v-if="reserves.length">С резервом {{ reserves.join(", ") }}.</span>
             </label>
             <button class="ui-btn ui-btn--tonal" :disabled="!retryShare || loading"
               @click="send('retry',{consent:room.consent.team,share:true})">Повторить шаг</button>
@@ -483,7 +556,7 @@ async function askParticipant() {
               <label class="consent">
                 <input v-model="followShare" type="checkbox" />
                 <span>Разрешаю передать задачу, уточнения и ответы между выбранными профилями, включая материалы
-                  ({{ teamHosts.join(", ") }}).<template v-if="!options?.unlimited"> До {{ options?.steps ?? (room.mode === "dialogue" ? 12 : 6) }} шагов за раунд.</template></span>
+                  ({{ teamHosts.join(", ") }}).<template v-if="reserves.length"> С резервом {{ reserves.join(", ") }}.</template><template v-if="!options?.unlimited"> До {{ options?.steps ?? (room.mode === "dialogue" ? 12 : 6) }} шагов за раунд.</template></span>
               </label>
               <footer>
                 <small>Осталось раундов: {{ room.rounds_left }}. Прежние ответы и уточнения остаются в истории.</small>
@@ -531,6 +604,11 @@ async function askParticipant() {
 </template>
 
 <style scoped>
+.recovery {border-top:1px solid var(--border);padding-top:13px;font-size:14px}
+.recovery .consent {margin-top:12px}
+.settings-row {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:center;margin:12px 0}
+.settings-row label {display:grid;gap:5px}
+@container(max-width:540px){.settings-row {grid-template-columns:minmax(0,1fr);gap:6px}}
 .choose { gap: 4px; padding: 4px; }
 .choose button { color: var(--accent); min-height: 37px; font-size: 14px; font-weight: 600; }
 .team-head h1 { font-size: 25px; letter-spacing: -.5px; }

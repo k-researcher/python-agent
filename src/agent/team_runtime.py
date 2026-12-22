@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,6 +36,7 @@ from agent.team_protocol import (
     TeamError,
     consult,
     round_of,
+    step_role,
 )
 from agent.team_providers import compatible
 from agent.team_roles import lineup, reserve, reviewer, title, writer
@@ -170,6 +172,93 @@ def participants(
     return result
 
 
+def recovery(room: TeamRoom) -> Event:
+    return dict((getattr(room, "events", None) or [{}])[0].get("recovery", {}))
+
+
+def backups(
+    registry: ResolvedModelRegistry, room: TeamRoom, team: dict[str, ResolvedModel]
+) -> dict[str, ResolvedModel]:
+    """A grant is bound to the original roster, registry and consented recipients."""
+    policy = recovery(room)
+    if (
+        not policy.get("fallback")
+        or any("previous_profiles" in e for e in room.events)
+        or (room.events[0].get("fallback_revision") != registry.checksum)
+    ):
+        return {}
+    if not policy.get("allow_fallback") or not math.isinf(step_limit(room, team)):
+        raise TeamError("Для резерва нужен подтверждённый бесплатный состав.")
+    result = {}
+
+    def identity(m: ResolvedModel) -> tuple[str, str]:
+        return endpoint(m.base_url), m.model
+
+    for role, name in policy["fallback"].items():
+        if role not in team:
+            raise TeamError("Неизвестная роль резерва.")
+        model = _ready(registry, name, title(room, role))
+        if not free_of_charge(model) or identity(model) == identity(team[role]):
+            raise TeamError("Выберите другую подтверждённую бесплатную модель для резерва.")
+        result[role] = model
+    check = reviewer(room)
+    author = writer(room)
+    if check and author:
+        protected = [author] if lineup(room) else ["analyst", "lead"]
+        identities = {identity(pool[r]) for r in protected for pool in (team, result) if r in pool}
+        if any(identity(pool[check]) in identities for pool in (team, result) if check in pool):
+            raise TeamError("Резерв должен сохранять независимость проверяющего.")
+    return result
+
+
+def round_timeout(room: TeamRoom, team: dict[str, ResolvedModel]) -> float | None:
+    limits = []
+    if settings.max_session_seconds is not None:
+        limits.append(float(settings.max_session_seconds))
+    if not all(free_of_charge(m) for m in team.values()):
+        limits.append(300.0)
+    if minutes := recovery(room).get("minutes"):
+        limits.append(float(minutes * 60))
+    return min(limits, default=None)
+
+
+def repeated(a: str, b: str) -> bool:
+    """Ignore formatting noise, but keep changes to code, numbers and operators."""
+
+    def tokens(text: str) -> list[str]:
+        return re.findall(r"\w+|[^\w\s]", text.casefold())
+
+    x, y = tokens(a), tokens(b)
+    if x == y:
+        return True
+    if min(len(x), len(y)) < 30:
+        return False
+    left = set(zip(x, x[1:], x[2:], strict=False))
+    right = set(zip(y, y[1:], y[2:], strict=False))
+    return len(left & right) > 0.94 * len(left | right)
+
+
+def stalled(snapshot: TeamRoom, event: Event) -> bool:
+    kind = event["kind"]
+    if kind not in {"review", "recheck", "share", "ask"} or (
+        kind in {"review", "recheck"} and event.get("verdict") != "revise"
+    ):
+        return False
+    number = round_of(snapshot)
+    previous = [e for e in snapshot.events if e.get("round", 1) == number]
+    if kind in {"review", "recheck"}:
+        drafts = [e["text"] for e in previous if e["kind"] in {"draft", "revision"}]
+        if len(drafts) < 2 or not repeated(*drafts[-2:]):
+            return False
+    return any(
+        e["role"] == event["role"]
+        and e.get("to") == event.get("to")
+        and (e["kind"] == kind or (kind == "recheck" and e["kind"] == "review"))
+        and repeated(e["text"], event["text"])
+        for e in previous[-16:]
+    )
+
+
 def participant(
     registry: ResolvedModelRegistry, room: TeamRoom, role: str, *, revision: str | None = None
 ) -> ResolvedModel:
@@ -190,12 +279,24 @@ def consent_key(models: dict[str, ResolvedModel], room: TeamRoom | None = None) 
     """Short fingerprint of the destinations. A changed destination needs a new consent."""
     pairs = sorted((role, endpoint(m.base_url), m.model) for role, m in models.items())
     payload = json.dumps(
-        [pairs, room.id, room.version, room.profiles, step_limit(room, models), lineup(room)]
+        [
+            pairs,
+            room.id,
+            room.version,
+            room.profiles,
+            step_limit(room, models),
+            lineup(room),
+            recovery(room),
+        ]
         if room
         else pairs,
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+class Stalled(TeamError):
+    pass
 
 
 class Finished(Exception):
@@ -529,10 +630,23 @@ def resume_stage(room: TeamRoom) -> str:
 async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
     limit = step_limit(start, pinned)
     used = spent_steps(start)
+    policy = recovery(start)
+    async with session_factory() as db:
+        reserve_models = backups(await effective_registry(db, settings), start, pinned)
+    switched = {
+        e["participant"]
+        for e in start.events
+        if e["kind"] == "fallback" and e.get("round", 1) == round_of(start)
+    }
+    if not switched.issubset(reserve_models):
+        raise TeamError("Настройки резерва изменились.")
 
     async def turn(step: Step | Turn, snapshot: TeamRoom) -> Event:
         nonlocal used
+        role = step_role(snapshot, step)
         attempt = 0
+        guidance = ""
+        compact = False
         observations: list[Event] = []
         roots = (snapshot.events or [{}])[0].get("roots", [])
         remaining = (
@@ -556,7 +670,11 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
                     raise Finished
                 registry = await effective_registry(db, settings)
                 current = participants(registry, live)
-                if current != pinned or step_limit(live, current) != limit:
+                if (
+                    current != pinned
+                    or step_limit(live, current) != limit
+                    or backups(registry, live, current) != reserve_models
+                ):
                     raise TeamError("Параметры участника изменились. Обсуждение прервано.")
                 if roots and roots[0]:
                     project = await db.get(Project, start.project_id)
@@ -566,15 +684,37 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
             if used >= limit:
                 raise TeamError("Достигнут предел шагов раунда. Нужен следующий раунд.")
             used += 1
+            active = pinned | {key: reserve_models[key] for key in switched}
+            model = active[role]
             try:
                 event = await consult(
                     snapshot,
                     step,
-                    pinned,
+                    active,
+                    guidance=guidance,
+                    compact=compact,
                     extended=bool(attempt),
                     inspect=bool(roots) and used + remaining < limit,
                     observations=observations[-4:],
                 )
+                duplicate = event["kind"] == "inspection" and any(
+                    item["query"]["search"] == event["text"]
+                    and item["query"]["line"] == event["line"]
+                    for item in observations
+                )
+                if duplicate or stalled(snapshot, event):
+                    raise CallError(
+                        f"{title(snapshot, role)} · {model.id} — повтор без новых данных.",
+                        {
+                            "participant": role,
+                            "profile": model.id,
+                            "error_kind": "repetition",
+                            "step": event["kind"],
+                            "prompt_tokens": event["prompt_tokens"],
+                            "completion_tokens": event["completion_tokens"],
+                        },
+                        transient=True,
+                    )
                 if event["kind"] in {"draft", "revision"}:
                     patches = await asyncio.to_thread(
                         prepare, (snapshot.events or [{}])[0], event["text"], all_models
@@ -584,8 +724,6 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
                 if event["kind"] != "inspection":
                     return event
                 query = Selection(search=event["text"], line=event["line"])
-                if any(item["query"] == query.model_dump() for item in observations):
-                    raise TeamError("Участник повторяет тот же запрос к проекту. Уточните задачу.")
                 try:
                     snippets = await asyncio.to_thread(evidence, roots, query, all_models)
                 except (ValueError, RuntimeError, OSError):
@@ -594,14 +732,30 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
                 event["sources"] = [item["path"] for item in snippets]
                 await append(start.id, start.owner, event)
                 attempt = 0
+                guidance = ""
                 continue
             except CallError as error:
                 info = error.info
-                again = (
-                    not attempt
-                    and error.transient
-                    and used + remaining < limit
-                    and free_of_charge(pinned[info["participant"]])
+                code = info["error_kind"]
+                stuck = code == "repetition"
+                budget = used + remaining < limit
+                eligible = error.transient and budget and free_of_charge(model)
+                again = eligible and attempt < policy.get("retries", 2)
+                reserve_model = reserve_models.get(role)
+                switch = (
+                    eligible
+                    and not again
+                    and reserve_model is not None
+                    and role not in switched
+                    and code != "rate_limit"
+                )
+                delay = max(
+                    info.get("retry_after", 0), (1 if code == "rate_limit" else 0.25) * 2**attempt
+                )
+                suffix = (
+                    f" Повтор {attempt + 1} из {policy.get('retries', 2)} через {delay:g} с."
+                    if again
+                    else ""
                 )
                 await append(
                     start.id,
@@ -610,14 +764,56 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
                         "role": "system",
                         "kind": "attempt",
                         **info,
-                        "text": str(error) + (" Повторяю этот шаг." if again else ""),
-                        "retrying": again,
+                        "text": str(error) + suffix,
+                        "retrying": again or switch or stuck,
                     },
                 )
+                if stuck:
+                    guidance = (
+                        "Нужен новый факт или контрпример. Избегай повторов и тех же запросов."
+                        if attempt == 0
+                        else "Проверь альтернативную гипотезу по исходникам или тестам. "
+                        "Если новых данных нет, зафиксируй нерешённый риск и заверши обмен."
+                    )
+                elif code == "context_overflow":
+                    compact = True
+                elif code == "length":
+                    guidance = "Предыдущий ответ обрезан. Ответь короче, сохраняя формат и вывод."
+                elif code in {"empty", "llm_empty_response"}:
+                    guidance = "Дай непустой краткий итог в требуемом формате."
+                if switch and reserve_model:
+                    if info.get("retry_after"):
+                        await asyncio.sleep(delay)
+                    await append(
+                        start.id,
+                        start.owner,
+                        {
+                            "role": "system",
+                            "kind": "fallback",
+                            "participant": role,
+                            "profile": reserve_model.id,
+                            "text": f"{title(snapshot, role)} · {model.id} → {reserve_model.id}",
+                        },
+                    )
+                    switched.add(role)
+                    attempt = 0
+                    continue
                 if not again:
+                    if stuck:
+                        if isinstance(step, Turn) and not step.question:
+                            return {
+                                "role": role,
+                                "profile": model.id,
+                                "kind": "ready",
+                                "text": "Повтор без новых данных. Спор не разрешён.",
+                                "responds_to": [e["seq"] for e in step.context],
+                            }
+                        raise Stalled(
+                            "Не удалось разрешить спор. Нужны новые данные или смена участника."
+                        ) from None
                     raise
                 attempt += 1
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(delay)
 
     async def record(event: Event, status: str | None = None, *, end: bool = False) -> TeamRoom:
         return await append(start.id, start.owner, event, status=status, terminal=end)
@@ -685,9 +881,18 @@ def _failure(errors: BaseExceptionGroup[BaseException]) -> str | None:
 async def execute(room: TeamRoom, models: dict[str, ResolvedModel]) -> None:
     try:
         try:
-            async with asyncio.timeout(min(300, settings.max_session_seconds or 300)):
+            async with asyncio.timeout(round_timeout(room, models)):
                 await _rounds(room, models)
             return
+        except* Stalled as stalled_errors:
+            await append(
+                room.id,
+                room.owner,
+                {"kind": "limit", "role": "system", "text": str(stalled_errors.exceptions[0])},
+                status="blocked",
+                terminal=True,
+            )
+            message = None
         except* Exception as errors:
             message = _failure(errors)
         if message is not None:

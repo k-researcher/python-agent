@@ -30,6 +30,8 @@ export interface Source {
 }
 export interface TeamMember { profile: string; title: string; id: string; model: string }
 export interface Entry {
+  recovery?: {fallback: Record<string,string>};
+  previous_profiles?: Profiles;
   sources?: string[];
   retrying?: boolean;
   patches?: {path:string; diff:string; error?:string; access:string}[];

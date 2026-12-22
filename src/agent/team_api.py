@@ -47,6 +47,7 @@ from agent.team_runtime import (
     allowed,
     append,
     apply_reviewed,
+    backups,
     consent_key,
     launch,
     launch_answer,
@@ -220,7 +221,16 @@ ItemPath = Annotated[str, Field(min_length=1, max_length=2048)]
 Access = Literal["read", "review", "auto"]
 
 
+class Recovery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    minutes: int | None = Field(default=None, ge=1, le=10080)
+    retries: int = Field(default=2, ge=0, le=3)
+    fallback: dict[str, str] = Field(default_factory=dict)
+    allow_fallback: bool = False
+
+
 class StartBase(WithFiles):
+    recovery: Recovery | None = None
     unlimited: bool = False
     project_context: bool = False
     project_access: Access = "read"
@@ -285,7 +295,9 @@ def public(room: TeamRoom, extra: dict[str, Any] | None = None) -> dict[str, Any
     events = []
     for event in reversed(room.events):
         event = {
-            k: v for k, v in event.items() if k not in {"lineup", "materials", "roots", "copies"}
+            k: v
+            for k, v in event.items()
+            if k not in {"lineup", "materials", "roots", "copies", "fallback_revision"}
         }
         if "patches" in event:
             event["patches"] = [
@@ -298,7 +310,7 @@ def public(room: TeamRoom, extra: dict[str, Any] | None = None) -> dict[str, Any
         if event.get("to") in titles:
             event["recipient"] = titles[event["to"]]
         if event["role"] in profiles:
-            event = {**event, "profile": profiles[event["role"]]}
+            event.setdefault("profile", profiles[event["role"]])
         events.append(event)
         profiles = event.get("previous_profiles", profiles)
     return {
@@ -462,6 +474,7 @@ async def start(project_id: str, payload: Start | DialogueStart, owner: Owner) -
         if (
             payload.project_context
             or payload.directories
+            or payload.recovery
             or payload.unlimited
             or payload.copy_access
         ):
@@ -497,6 +510,14 @@ async def start(project_id: str, payload: Start | DialogueStart, owner: Owner) -
                     }
                 ]
             scope = room.events[0]
+            if payload.recovery:
+                if payload.recovery.fallback and not payload.recovery.allow_fallback:
+                    raise HTTPException(
+                        422, "Подтвердите передачу материалов резервным участникам."
+                    )
+                scope["recovery"] = payload.recovery.model_dump()
+                if payload.recovery.fallback:
+                    scope["fallback_revision"] = registry.checksum
             modes = [
                 payload.project_access if payload.project_context else "read",
                 *(payload.directory_access or ["read"] * len(payload.directories)),
@@ -521,6 +542,7 @@ async def start(project_id: str, payload: Start | DialogueStart, owner: Owner) -
                     scope["text"] = "Настройки обсуждения сохранены."
         try:
             profiles = participants(registry, room)
+            backups(registry, room, profiles)
             if payload.unlimited != math.isinf(step_limit(room, profiles)) or (
                 payload.steps is not None and payload.steps != step_limit(room, profiles)
             ):
@@ -547,7 +569,7 @@ async def start(project_id: str, payload: Start | DialogueStart, owner: Owner) -
                 and dialogue(previous) == dialogue(room)
                 and all(
                     (previous.events or [{}])[0].get(k) == (room.events or [{}])[0].get(k)
-                    for k in ("roots", "copies", "access", "unlimited")
+                    for k in ("roots", "copies", "access", "unlimited", "recovery")
                 )
                 and (
                     not room.events

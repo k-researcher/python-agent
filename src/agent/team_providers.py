@@ -130,7 +130,9 @@ async def native_text(client: LLMClient, request: WireRequest) -> LLMResponse:
                     raw.extend(chunk)
                 if response.status_code != 200:
                     info = classify_http_error(response.status_code, raw.decode(errors="replace"))
-                    raise LLMError("Ошибка API модели.", info=info)
+                    raise LLMError("Ошибка API модели.", info=info) from httpx.HTTPStatusError(
+                        "API", request=response.request, response=response
+                    )
     try:
         return _read(model.kind, json.loads(raw))
     except (ValueError, RecursionError):

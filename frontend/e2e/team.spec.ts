@@ -362,7 +362,7 @@ test("team sources, dynamic mentions and unlimited free profiles", async ({ page
   await seedApp(page, themeOf(info), panelStateForWidth(width));
   await installRoutes(page);
   await installWsMock(page);
-  const profiles = ["Atlas", "North", "Elm"].map(name=>({name,model:name,configured:true,team_free:true,destination:"example.org"}));
+  const profiles = ["Atlas", "North", "Elm","River"].map(name=>({name,model:name,configured:true,team_free:true,destination:"example.org"}));
   await page.route("**/api/config/public", route => route.fulfill({json:{
     ...mockConfig,team_enabled:true,models_checksum:"revision",llm_profiles:profiles,
   }}));
@@ -373,6 +373,7 @@ test("team sources, dynamic mentions and unlimited free profiles", async ({ page
   await page.route("**/api/projects/p1/team", route=>{
     if(route.request().method()==="GET") return route.fulfill({json:[]});
     expect(route.request().postDataJSON()).toMatchObject({
+      recovery:{minutes:null,retries:2,allow_fallback:true,fallback:{critic:"River"}},
       project_context:true,project_access:"review",unlimited:true,
       directories:["/work/contracts","/work/tests"], directory_access:["read","auto"],
       copy_access:["read","read"],goal:"@North проверьте повторное зачисление платежа.",
@@ -388,7 +389,7 @@ test("team sources, dynamic mentions and unlimited free profiles", async ({ page
   await page.getByRole("button",{name:/@North/}).click();
   await goal.pressSequentially(" проверьте повторное зачисление платежа.");
   await page.getByLabel("Доступ к проекту").selectOption("review");
-  const consent=page.getByRole("checkbox",{name:/Разрешаю передать/});
+  const consent=page.getByRole("checkbox",{name:/Разрешаю передать задачу/});
   await consent.check();
   for(const folder of ["/work/contracts","/work/tests"]){
     await page.getByRole("button",{name:"Папка по пути"}).click();
@@ -405,11 +406,21 @@ test("team sources, dynamic mentions and unlimited free profiles", async ({ page
   await page.getByRole("button",{name:"Загрузить страницу"}).click();
   await expect(page.getByText("https://example.org/api/payments", {exact:true})).toBeVisible();
   await expect(page.getByText(/До готовности или остановки/)).toBeVisible();
+  await page.getByText("Время и восстановление",{exact:true}).click();
+  await page.getByLabel("Использовать резерв при временном сбое").check();
+  await page.getByLabel("Резерв · Критик",{exact:true}).selectOption("River");
+  const grant=page.getByRole("checkbox",{name:/Разрешаю передать материалы и историю/});
+  await grant.check();
+  const minutes=page.getByLabel("Время обсуждения за раунд");
+  await minutes.selectOption("15");
+  await expect(grant).not.toBeChecked();
+  await minutes.selectOption({label:"Без ограничения"});
+  await grant.check();
   await expectNoHorizontalOverflow(page);
   if(process.env.TEAM_PREVIEW && info.project.name==="desktop-mint") {
     await page.setViewportSize({ width:1700, height:900 });
     await consent.check();
-    await page.locator(".team").screenshot({path:process.env.TEAM_PREVIEW});
+    await page.locator(".recovery").screenshot({path:process.env.TEAM_PREVIEW});
   }
   await consent.check();
   await page.getByRole("button",{name:"Начать обсуждение"}).click();
