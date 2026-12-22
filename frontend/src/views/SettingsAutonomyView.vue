@@ -6,17 +6,21 @@ import SettingsHeader from "../components/settings/SettingsHeader.vue";
 import ToggleSwitch from "../components/settings/ToggleSwitch.vue";
 
 const actions = [
-  ["read", "Чтение и поиск", true],
-  ["edit", "Новые файлы и точечные правки", true],
-  ["checks", "Проверки проекта в изоляции", true],
-  ["git_read", "Просмотр изменений и истории Git", true],
-  ["overwrite", "Перезапись и массовые замены", false],
-  ["delete", "Удаление файлов и сброс изменений", false],
-  ["commit", "Создание коммита и изменение истории", false],
-  ["push", "Отправка изменений в Git", false],
-  ["shell", "Остальные команды терминала", false],
-  ["external", "Внешние инструменты, сеть и базы данных", false],
-  ["child", "Запуск дочернего агента", false],
+  ["read", "Чтение и поиск"],
+  ["edit", "Новые файлы и точечные правки"],
+  ["checks", "Проверки проекта в изоляции"],
+  ["git_read", "Просмотр изменений и истории Git"],
+  ["overwrite", "Перезапись и массовые замены"],
+  ["delete", "Удаление файлов"],
+  ["git_index", "Индекс Git · отдельные файлы"],
+  ["git_bulk", "Массовая подготовка индекса Git"],
+  ["commit", "Создание коммита"],
+  ["history", "Слияние и изменение истории Git"],
+  ["git_reset", "Жёсткий сброс и очистка Git"],
+  ["push", "Отправка изменений в Git"],
+  ["shell", "Остальные команды терминала"],
+  ["external", "Внешние инструменты, сеть и базы данных"],
+  ["child", "Запуск дочернего агента"],
 ] as const;
 type Rule = typeof actions[number][0];
 type Rules = Record<Rule, "allow" | "ask" | "deny"> & { enabled: boolean; revision: string; blocked_programs?: string[] };
@@ -129,11 +133,11 @@ async function stop() {
       </section>
       <div class="feedback" role="status">{{ notice }}</div>
       <section class="ui-card" v-if="rules.enabled">
-        <label v-for="[key, title, automatic] in actions" :key="key" class="row rule">
+        <label v-for="[key, title] in actions" :key="key" class="row rule">
           <span>{{ title }}</span>
           <select class="ui-input" :value="rules[key]" :disabled="busy" :aria-label="title"
             @change="save(key, ($event.target as HTMLSelectElement).value)">
-            <option v-if="automatic" value="allow">Разрешить</option>
+            <option value="allow">Разрешить</option>
             <option value="ask">Спрашивать</option>
             <option value="deny">Запретить</option>
           </select>
@@ -144,7 +148,7 @@ async function stop() {
           </label>
           <button class="ui-btn ui-btn--tonal" :disabled="busy">Сохранить список</button>
         </form>
-        <p class="ui-hint">Разрешение действует в пределах системной изоляции. Если она недоступна, запуск команды блокируется.</p>
+        <p class="ui-hint">Разрешения действуют в пределах системной изоляции. Для отправки в Git нужен сетевой доступ на сервере.</p>
       </section>
       <details v-if="rules.enabled" class="ui-card" :key="projectId" @toggle="($event.target as HTMLDetailsElement).open && loadHistory()">
         <summary>Последние действия</summary>

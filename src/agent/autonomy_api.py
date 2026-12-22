@@ -54,13 +54,13 @@ async def owner(
 @router.get("")
 async def read_rules(project_id: str, request: Request, db: Database) -> Rules:
     project = await owner(db, request, project_id)
-    return Rules.model_validate(project.autonomy or {})
+    return Rules.saved(project.autonomy)
 
 
 @router.put("")
 async def change_rules(project_id: str, request: Request, db: Database, payload: Rules) -> Rules:
     project = await owner(db, request, project_id, lock=True)
-    current = Rules.model_validate(project.autonomy or {})
+    current = Rules.saved(project.autonomy)
     if current.revision != payload.revision:
         raise HTTPException(409, "Правила изменились. Обновите страницу")
     saved = payload.model_copy(update={"revision": uuid4().hex})

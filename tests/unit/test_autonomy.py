@@ -178,9 +178,7 @@ def test_write_area_applies_to_every_patch_target(tmp_path):
         )
 
 
-@pytest.mark.parametrize(
-    "command", ["rm -rf a", "git restore .", "git checkout -- a", "git clean -fd", "del a.txt"]
-)
+@pytest.mark.parametrize("command", ["rm -rf a", "git restore .", "git checkout -- a", "del a.txt"])
 def test_terminal_deletion_is_refused_with_the_file_tool(tmp_path, command):
     with pytest.raises(ToolError, match="remove_file"):
         decide(tmp_path, "shell", {"command": command})
@@ -193,14 +191,44 @@ def test_git_is_classified_by_its_subcommand(tmp_path):
         return stamp(Rules(enabled=True), project, "shell", {"command": command}, risk, "s", "c")
 
     # A revision named like an operation does not turn a read into a publication.
-    assert policy("git show push", "read_only")["rule"] == "read"
-    assert policy("git log push..origin/push", "read_only")["rule"] == "read"
+    assert policy("git show push", "read_only")["rule"] == "git_read"
+    assert policy("git log push..origin/push", "read_only")["rule"] == "git_read"
     assert policy("git -C . push --force")["rule"] == "push"
     assert policy("git commit -m msg")["rule"] == "commit"
     assert policy("git-push origin main")["rule"] == "push"
-    # The copy has no repository: the model learns which tools to use instead.
-    with pytest.raises(ToolError, match="git_diff"):
-        policy("git diff --stat")
+    for cmd in [
+        "git status -sb",
+        "git diff --stat",
+        "git diff --cached --check",
+        "git log -1 --oneline",
+    ]:
+        assert policy(cmd)["decision"] == "allow"
+    assert policy("git add -A")["decision"] == "ask"
+    assert policy("git merge dev")["decision"] == "ask"
+    assert policy("git clean -fd")["decision"] == "deny"
+    assert policy("git reset --hard")["decision"] == "deny"
+    for cmd in ["git add -- file", "git restore --staged file", "git reset HEAD -- file"]:
+        assert policy(cmd)["decision"] == "allow"
+        for choice in ("ask", "allow", "deny"):
+            assert (
+                decide(tmp_path, "shell", {"command": cmd}, git_index=choice)["decision"] == choice
+            )
+    for cmd in [
+        "git add -- ../file",
+        "git add -- .env",
+        "git add -- .git/config",
+        "git add -f file",
+        "git add -- :(glob)*",
+        "git -c core.hooksPath=abc add file",
+        "git diff --output=other",
+    ]:
+        with pytest.raises(ToolError):
+            policy(cmd)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/token").write_text("api_key=very_private")
+    for cmd in ["git add src/token", "git add src", "git add other"]:
+        with pytest.raises(ToolError):
+            decide(tmp_path, "shell", {"command": cmd}, write_paths=["src"])
 
 
 def test_patch_gets_the_strictest_rule_of_all_its_parts(tmp_path):
@@ -273,3 +301,48 @@ async def test_changed_after_recheck_keeps_new_work(tmp_path, name, args):
         await ToolRegistry().get(name, "dev").execute(context, args)
     assert original.read_text() == changed
     assert not (tmp_path / "b").exists()
+
+
+def test_existing_git_denial_is_preserved():
+    assert Rules.saved({"commit": "deny"}).history == "deny"
+    assert Rules.saved({"commit": "deny", "history": "allow"}).history == "allow"
+    assert Rules().history == Rules().commit == "ask"
+
+
+def test_commit_approval_binds_index_and_head(tmp_path):
+    git = tmp_path / ".git"
+    ref = git / "refs" / "heads" / "dev"
+    ref.parent.mkdir(parents=True)
+    (git / "HEAD").write_text("ref: refs/heads/dev\n")
+    ref.write_text("a" * 40)
+    (git / "index").write_bytes(b"staged")
+    args = {"command": "git commit -m reviewed"}
+    before = decide(tmp_path, "shell", args)
+    assert before["decision"] == "ask"
+    assert decide(tmp_path, "shell", args) == before
+    (git / "index").write_bytes(b"different")
+    after = decide(tmp_path, "shell", args)
+    assert after != before
+    ref.write_text("b" * 40)
+    assert decide(tmp_path, "shell", args) != after
+
+
+@pytest.mark.parametrize(
+    "command, rule",
+    [
+        ("git commit -m reviewed", "commit"),
+        ("git push origin dev", "push"),
+        ("git merge dev", "history"),
+        ("git rebase dev", "history"),
+        ("git cherry-pick dev", "history"),
+        ("git tag v1", "history"),
+        ("git reset --hard", "git_reset"),
+        ("git clean -fd", "git_reset"),
+        ("git add -A", "git_bulk"),
+    ],
+)
+def test_critical_git_rules_are_independent(tmp_path, command, rule):
+    for choice in ("allow", "ask", "deny"):
+        decision = decide(tmp_path, "shell", {"command": command}, **{rule: choice})
+        assert decision["rule"] == rule
+        assert decision["decision"] == choice

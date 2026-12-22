@@ -17,7 +17,7 @@ async function show() {
   return wrapper;
 }
 
-it("requires a project and an explicit switch, never offers automatic push", async () => {
+it("requires a project and an explicit switch, offers all three choices for every rule", async () => {
   vi.mocked(request).mockResolvedValueOnce({ ...enabled, enabled: false }).mockResolvedValue(enabled);
   const wrapper = await show();
   expect(wrapper.text()).toContain("/copy");
@@ -28,7 +28,12 @@ it("requires a project and an explicit switch, never offers automatic push", asy
     method: "PUT", body: JSON.stringify(enabled),
   });
   const push = wrapper.get('select[aria-label="Отправка изменений в Git"]');
-  expect(push.text()).not.toContain("Разрешить");
+  const controls=wrapper.findAll("select[aria-label]").filter(s=>s.find('option[value="ask"]').exists());
+  expect(controls).toHaveLength(15);
+  for(const control of controls) {
+    expect(control.findAll("option").map(o=>o.attributes("value"))).toEqual(["allow","ask","deny"]);
+  }
+  expect(push.text()).toContain("Разрешить");
   expect(push.text()).toContain("Запретить");
 });
 

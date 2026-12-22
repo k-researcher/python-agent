@@ -75,7 +75,13 @@ def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
         process.kill()
 
 
-async def _run_git(context: ToolContext, args: list[str], timeout: int = 60) -> dict[str, Any]:
+async def _run_git(
+    context: ToolContext,
+    args: list[str],
+    timeout: int = 60,
+    *,
+    allowed_codes: tuple[int, ...] = (0,),
+) -> dict[str, Any]:
     """Run git with fixed arguments, no shell, and a sandbox when configured."""
     # Repository configuration can name commands that git runs even for read operations
     # (fsmonitor, hooks, textconv). Turn them off. Clean/smudge filters from the repository
@@ -92,6 +98,9 @@ async def _run_git(context: ToolContext, args: list[str], timeout: int = 60) -> 
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_PAGER": "cat",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ALLOW_PROTOCOL": "https",
+            "GIT_NO_LAZY_FETCH": "1",
             "PAGER": "cat",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_ATTR_NOSYSTEM": "1",
@@ -160,11 +169,12 @@ async def _run_git(context: ToolContext, args: list[str], timeout: int = 60) -> 
 
     stdout, stdout_truncated = stdout_result
     stderr, stderr_truncated = stderr_result
-    if process.returncode != 0 and not killed_for_output:
+    if process.returncode not in allowed_codes and not killed_for_output:
         err_msg = redact_project_text(stderr.decode(errors="replace"))[:500]
         raise ToolError(f"Git error: {err_msg or 'command failed'}")
 
     return {
+        "exit_code": process.returncode,
         "stdout": redact_project_text(stdout.decode(errors="replace")),
         "stderr": redact_project_text(stderr.decode(errors="replace")),
         "truncated": stdout_truncated or stderr_truncated,
@@ -280,6 +290,10 @@ class GitDiffTool(Tool):
         "type": "object",
         "properties": {
             "staged": {"type": "boolean", "default": False},
+            "format": {
+                "type": "string",
+                "enum": ["patch", "stat", "name-only", "name-status", "check"],
+            },
             "paths": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -305,10 +319,24 @@ class GitDiffTool(Tool):
         args = ["diff", f"-U{context_lines}", "--no-color", "--no-ext-diff", "--no-textconv"]
         if staged:
             args.append("--cached")
+        format_ = arguments.get("format", "patch")
+        if format_ != "patch":
+            args.append("--" + format_)
         args.extend(_pathspec(paths))
+        return await run_diff(context, args)
 
-        result = await _run_git(context, args)
-        return {"diff": _filter_diff_output(result["stdout"]), "truncated": result["truncated"]}
+
+async def run_diff(context: ToolContext, args: list[str]) -> dict[str, Any]:
+    checking = "--check" in args
+    result = await _run_git(context, args, allowed_codes=(0, 2) if checking else (0,))
+    output = _filter_diff_output(result["stdout"])
+    if checking:
+        # Git also prints the offending source line, without a diff header.
+        output = "\n".join(line for line in output.splitlines() if not line.startswith("+"))
+    answer = {"diff": output, "truncated": result["truncated"]}
+    if checking:
+        answer["exit_code"] = result["exit_code"]
+    return answer
 
 
 def _validate_paths(paths: list[str]) -> list[str]:
