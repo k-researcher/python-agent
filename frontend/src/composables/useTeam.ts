@@ -25,7 +25,15 @@ export const stages = {
   completed: "Готово", blocked: "Нужно решение", stopped: "Остановлено", interrupted: "Прервано", error: "Ошибка",
 };
 
+export interface Source {
+  link?: boolean; path?: string; name: string; text: string; kind: string; access: "read"|"review"|"auto";
+}
+export interface TeamMember { profile: string; title: string; id: string; model: string }
 export interface Entry {
+  sources?: string[];
+  retrying?: boolean;
+  patches?: {path:string; diff:string; error?:string; access:string}[];
+  applied?: {draft:number;index:number;copy?:string;error?:string}[];
   seq: number;
   at: string;
   kind: string;
@@ -55,6 +63,13 @@ export interface Room extends Summary {
   lineup?: Lineup | null;
   titles?: Record<string, string>;
   steps?: number | null;
+  unlimited?: boolean;
+  sources?: string[];
+  directories?: string[];
+  project_context?: boolean;
+  access?: string[];
+  copy_access?: string[];
+  can_retry?: boolean;
   mode?: "structured" | "dialogue";
   profiles: Profiles;
   active: boolean;
@@ -99,7 +114,7 @@ export function finalAnswerOf(room: Room): Entry | undefined {
 /** The history without the service handoff and the answer that is shown above it. */
 export function timelineOf(room: Room): Entry[] {
   const shown = finalAnswerOf(room)?.seq;
-  return room.events.filter((e) => !["handoff", "dialogue"].includes(e.kind) && e.seq !== shown);
+  return room.events.filter((e) => !["handoff", "dialogue","materials"].includes(e.kind) && (e.kind !== "attempt" || e.retrying) && e.seq !== shown);
 }
 
 export function entryLabel(entry: Entry, labels: Record<string, string>): string {
@@ -213,7 +228,7 @@ export function useTeam(project: () => string | null) {
   }
 
   async function send(
-    action: "start" | "notes" | "stop" | "continue" | "ask", payload?: object) {
+    action: "start" | "notes" | "stop" | "continue" | "ask" | "retry" | "apply", payload?: object) {
     if (loading.value || !project()) return false;
     const current = epoch;
     error.value = "";
@@ -242,7 +257,7 @@ export function useTeam(project: () => string | null) {
   }
 
   async function preview(profiles: Profiles | Lineup, signal: AbortSignal) {
-    return request<Pick<Room, "steps" | "issues" | "consent">>(
+    return request<Pick<Room, "steps" | "unlimited" | "issues" | "consent">>(
       url.value + "/" + room.value!.id + "/preview",
       { method: "POST", body: JSON.stringify(profiles), signal },
     );

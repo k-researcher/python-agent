@@ -2,13 +2,14 @@
 import { computed, ref, watch } from "vue";
 import {
   ArrowRight, CheckCheck, Compass, MessageCircle, Plus, RefreshCw, Search,
-  Send, ShieldCheck, Square, UsersRound,
+  Send, ShieldCheck, Square,
 } from "lucide-vue-next";
 import { plural } from "../components/chat/reasoning";
+import TeamInput from "../components/TeamInput.vue";
 import TeamLineup from "../components/TeamLineup.vue";
 import {
   classic, entryLabel, finalAnswerOf, reserved, roundOf, stages, timelineOf, useTeam, type Lineup,
-  type Entry, type Profiles, type Role,
+  type Entry, type Profiles, type Role, type Source,
 } from "../composables/useTeam";
 import { useAppStore } from "../stores/app";
 
@@ -35,6 +36,7 @@ const labels: Record<string, string> = {
   analysis: "Предложение", challenge: "Независимая проверка", draft: "Первый вариант",
   revision: "Исправленный вариант", review: "Проверка", recheck: "Повторная проверка",
   note: "Уточнение для ведущего", followup: "Продолжение", handoff: "Передача материалов",
+  inspection:"Поиск по проекту", attempt:"Повтор запроса", resume:"Возобновление", applied:"Изменения",
   stop: "Остановка", error: "Ошибка", ready: "Вывод", limit: "Лимит обсуждения",
 };
 const verdicts = { accept: "Принято", revise: "Нужна правка", blocked: "Нужны данные" };
@@ -52,6 +54,30 @@ const selected = computed(() => mode.value === "dialogue"
   ? lineup.value.members.map(m => m.profile) : Object.values(picks.value));
 const destinations = computed(() => [...new Set(models.value
   .filter((m) => selected.value.includes(m.name)).map((m) => m.destination))]);
+const include = ref(true);
+const access = ref<Source["access"]>("read");
+const files = ref<Source[]>([]);
+const noteFiles = ref<Source[]>([]);
+const followFiles = ref<Source[]>([]);
+const questionFiles = ref<Source[]>([]);
+const preparing = ref(false);
+const preparingNote = ref(false);
+const preparingFollow = ref(false);
+const preparingQuestion = ref(false);
+const retryShare = ref(false);
+const unlimited = computed(()=>selected.value.length>0 && selected.value.every(profile=>models.value.find(m=>m.name===profile)?.team_free));
+function roster(profiles:Profiles, team?:Lineup|null) {
+  return (team ? team.members.map(m=>({id:m.id,profile:m.profile})) :
+    Object.entries(profiles).map(([id,profile])=>({id,profile}))).filter(m=>m.profile).map(m=>({
+    ...m, title:roles.value.find(r=>r.key===m.id)?.title ?? m.id,
+    model:models.value.find(model=>model.name===m.profile)?.model ?? m.profile,
+  }));
+}
+const members = computed(()=>room.value ? roster(room.value.profiles,room.value.lineup)
+  : roster(picks.value,mode.value==="dialogue" ? lineup.value : null));
+function attachments(list:Source[]) {
+  return list.filter(f=>!f.path).map(({name,text})=>({name,text}));
+}
 const steps = computed(() => mode.value === "structured" ? 6 : selected.value.length ? Math.min(
   ...selected.value.map(name => models.value.find(m => m.name === name)?.team_dialogue_steps ?? 12),
 ) : 0);
@@ -60,7 +86,7 @@ const valid = computed(() => {
   const { analyst, critic, lead } = picks.value;
   return !!app.config?.models_checksum && selected.value.length > 0 &&
     selected.value.every((name) => models.value.some((m) => m.name === name)) &&
-    (mode.value === "dialogue" ? minimum.value <= steps.value : critic !== analyst && critic !== lead);
+    (mode.value === "dialogue" ? unlimited.value || minimum.value <= steps.value : critic !== analyst && critic !== lead);
 });
 const currentEvents = computed(() => room.value?.events.filter(
   (e) => roundOf(e) === (room.value?.round ?? 1)) ?? []);
@@ -75,6 +101,26 @@ function delivery(entry: Entry) {
     ? "Ожидает ответа" : "Без ответа";
 }
 const finalAnswer = computed(() => (room.value ? finalAnswerOf(room.value) : undefined));
+const accessNames:Record<string,string> = {read:"Чтение", auto:"Автоматические правки",review:"Правки с просмотром"};
+const autoTargets = computed(()=>[
+  ...(room.value?.access ?? []).flatMap((a,i)=>a==="auto"?[i===0?project.value?.name:room.value?.directories?.[i-1]]:[]),
+  ...(room.value?.copy_access ?? []).flatMap((a,i)=>a==="auto"?["копия "+(i+1)]:[]),
+]);
+const answerText = computed(()=> {
+  const draft=finalAnswer.value;
+  if (!draft || !draft.patches?.length || draft.patches.some(p=>p.error)) return draft?.text;
+  return draft.text.replace(/(?:^|\n)```team-edit\s*\n[\s\S]+?\n```[ \t]*(?:\n|$)/,"\n").trim();
+});
+const patches = computed(()=>finalAnswer.value?.patches?.map((patch,index)=>({
+  ...patch, index, result:room.value?.events.flatMap(e=>e.applied ?? []).find(e=>e.draft===finalAnswer.value?.seq && e.index===index),
+})) ?? []);
+function downloadCopy(text:string) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text],{type:"text/plain;charset=utf-8"}));
+  a.download="copy.txt";
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
 const timeline = computed(() => (room.value ? timelineOf(room.value) : []));
 // A header opens each round. A room with one round shows no headers.
 const rounds = computed(() => {
@@ -107,12 +153,13 @@ watch(models, (list) => {
   };
   lineup.value = classic(picks.value);
 }, { immediate: true });
-watch([picks, lineup, goal, mode, steps], () => { share.value = false; }, { deep: true });
+watch([picks, lineup, goal, mode, steps, unlimited, include, access, files], () => { share.value = false; }, { deep: true });
 watch(() => props.projectId, () => {
+  files.value=[]; include.value=true; access.value="read";
   goal.value = note.value = ""; share.value = false; lineup.value = classic(picks.value);
 });
 watch(() => room.value?.id, () => {
-  note.value = "";
+  follow.value = question.value = ""; note.value = ""; noteFiles.value=[]; followFiles.value=[];questionFiles.value=[];
   target.value = room.value?.mode === "dialogue" ? "all" : "lead";
 });
 
@@ -147,16 +194,21 @@ function roleStatus(role: Role) {
 }
 
 async function start() {
-  if (!goal.value.trim() || !valid.value || !share.value) return;
+  if (preparing.value || !goal.value.trim() || !valid.value || !share.value) return;
   if (await send("start", {
     ...(mode.value === "dialogue" ? { lineup: lineup.value } : picks.value),
-    mode: mode.value, steps: steps.value, goal: goal.value, revision: app.config?.models_checksum, share: true,
-  })) goal.value = "";
+    mode: mode.value, steps: unlimited.value ? undefined : steps.value, unlimited: unlimited.value,
+    project_context:include.value, project_access:access.value,
+    directories:files.value.filter(f=>f.path).map(f=>f.path),
+    directory_access:files.value.filter(f=>f.path).map(f=>f.access),
+    attachments:attachments(files.value),copy_access:files.value.filter(f=>!f.path).map(f=>f.access),
+    goal: goal.value, revision: app.config?.models_checksum, share: true,
+  })) { goal.value = ""; files.value=[]; include.value=true; access.value="read"; }
 }
 
 function clarify() {
   if (!room.value) return;
-  goal.value = room.value.goal;
+  goal.value = room.value.goal.split("<attachment ")[0].trim();
   mode.value = room.value.mode ?? "structured";
   if (room.value.lineup) lineup.value = JSON.parse(JSON.stringify(room.value.lineup));
   else picks.value = { ...room.value.profiles };
@@ -165,7 +217,7 @@ function clarify() {
 }
 
 async function addNote() {
-  if (note.value.trim() && await send("notes", { text: note.value, to: target.value })) note.value = "";
+  if (!preparingNote.value && note.value.trim() && await send("notes", { text: note.value, to: target.value, attachments:attachments(noteFiles.value) })) {note.value = "";noteFiles.value=[];}
 }
 
 const follow = ref("");
@@ -194,6 +246,7 @@ watch(() => room.value, (current) => {
   if (!current) follow.value = question.value = "";
 });
 watch([proposed, nextTeam, () => room.value?.version], async (_, __, cleanup) => {
+  retryShare.value=false;
   followShare.value = false;
   proposal.value = undefined;
   if (!room.value || room.value.active || !changed.value) return;
@@ -211,8 +264,8 @@ const mayContinue = computed(() =>
 const mayAsk = computed(() =>
   !!room.value?.consent?.[asked.value] && (room.value.questions_left ?? 0) > 0);
 // Every sending needs its own consent, for the destinations the page shows right now.
-watch([follow, () => options.value?.consent?.team], () => { followShare.value = false; });
-watch([() => room.value?.id, asked, () => room.value?.consent?.[asked.value]], () => {
+watch([follow, followFiles, () => options.value?.consent?.team], () => { followShare.value = false; });
+watch([question,questionFiles, () => room.value?.id, asked, () => room.value?.consent?.[asked.value]], () => {
   questionShare.value = false;
 });
 
@@ -220,19 +273,19 @@ async function continueDiscussion() {
   const current = room.value;
   if (!current || !mayContinue.value || !followShare.value || !follow.value.trim()) return;
   const sent = await send("continue", {
-    text: follow.value, revision: app.config?.models_checksum, share: true,
+    text: follow.value, attachments:attachments(followFiles.value), revision: app.config?.models_checksum, share: true,
     consent: options.value?.consent?.team,
     ...(changed.value ? { profiles: nextTeam.value ?? proposed.value } : {}),
   });
-  if (sent) follow.value = "";
+  if (sent) {follow.value = "";followFiles.value=[];}
 }
 
 async function askParticipant() {
   const current = room.value;
   const consent = current?.consent?.[asked.value];
   if (!consent || !question.value.trim()) return;
-  const sent = await send("ask", { role: asked.value, text: question.value, share: true, consent });
-  if (sent) question.value = "";
+  const sent = await send("ask", { role: asked.value, text: question.value, attachments:attachments(questionFiles.value), share: true, consent });
+  if (sent) {question.value = "";questionFiles.value=[];}
 }
 </script>
 
@@ -240,9 +293,17 @@ async function askParticipant() {
   <section class="team ui-page">
     <header class="team-head">
       <div>
-        <p class="project"><UsersRound :size="16" />{{ project?.name }}</p>
+        <p class="project">{{ project?.name }}</p>
         <h1 class="ui-page__title">Командная работа</h1>
       </div>
+          <div v-if="!room && enabled" class="ui-tabs choose" role="group" aria-label="Способ обсуждения">
+            <button type="button" :aria-pressed="mode === 'structured'" @click="mode = 'structured'">
+              Независимый разбор
+            </button>
+            <button type="button" :aria-pressed="mode === 'dialogue'" @click="mode = 'dialogue'">
+              Свободный диалог
+            </button>
+          </div>
       <button v-if="room && !room.active" class="ui-btn ui-btn--outlined" :disabled="loading" @click="open('')">
         <Plus :size="16" /> Новая задача
       </button>
@@ -278,45 +339,33 @@ async function askParticipant() {
               <span v-if="cost"> · {{ cost }}</span>
             </small>
           </p>
-          <h2>{{ room.goal }}</h2>
+          <h2>{{ room.goal.split("<attachment ")[0] }}</h2>
+          <details v-if="room.goal.includes('<attachment ')"><summary>Вложения к задаче</summary><p>{{ room.goal.slice(room.goal.indexOf('<attachment ')) }}</p></details>
+          <small v-if="autoTargets.length">Автоматические правки после проверки · {{ autoTargets.join(" · ") }}</small>
+          <details v-if="room.project_context || room.directories?.length">
+            <summary>Источники · {{ room.sources?.length ?? 0 }} начальных фрагментов</summary>
+            <p v-if="room.project_context">{{ project?.name }} · {{ accessNames[room.access?.[0] ?? "read"] }}</p>
+            <p v-for="(path,i) of room.directories" :key="path">@{{ i+1 }}/ · {{ path }} · {{ accessNames[room.access?.[i+1] ?? "read"] }}</p>
+            <small>{{ room.sources?.join(" · ") || "Начальных фрагментов нет. Доступен поиск по подключённым папкам." }}</small>
+          </details>
         </section>
-        <div v-else class="choose">
-          <div class="ui-tabs" role="group" aria-label="Способ обсуждения">
-            <button type="button" :aria-pressed="mode === 'structured'" @click="mode = 'structured'">
-              Независимый разбор
-            </button>
-            <button type="button" :aria-pressed="mode === 'dialogue'" @click="mode = 'dialogue'">
-              Свободный диалог
-            </button>
-          </div>
-          <p v-if="mode === 'dialogue'" class="intro">
-            Выберите роли и модели. Участники смогут задавать друг другу вопросы.
-            Итог и независимую проверку можно назначить отдельно.
-          </p>
-          <p v-else class="intro">
-          Аналитик и критик начнут одновременно. Ведущий сопоставит их выводы,
-          а критик проверит ответ и при необходимости вернёт его на доработку.
-          </p>
-        </div>
         <TeamLineup v-if="!room && mode === 'dialogue'" :key="projectId" v-model="lineup"
           :project-id="projectId" :models="models" />
-        <section v-else class="members" aria-label="Участники">
+        <section v-else class="members" :class="{picking: !room}" aria-label="Участники">
           <div v-for="r in roles" :key="r.key" class="member" :class="r.key">
-            <div class="who"><component :is="r.icon" :size="17" />{{ r.title }}</div>
+            <div class="who"><component v-if="room" :is="r.icon" :size="17" />{{ r.title }}</div>
             <b v-if="room">{{ room.profiles[r.key] }}</b>
             <select v-else v-model="picks[r.key]" :aria-label="r.title" class="ui-input">
               <option v-if="!picks[r.key]" value="" disabled>Выберите модель</option>
-              <option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }} · {{ m.model }}</option>
+              <option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }}{{ m.model !== m.name ? " · "+m.model : "" }}</option>
             </select>
-            <small>{{ roleStatus(r.key) }}</small>
+            <small v-if="room">{{ roleStatus(r.key) }}</small>
           </div>
         </section>
-        <form v-if="!room" class="compose" @submit.prevent="start">
-          <label class="ui-field">
-            <b>Общая задача</b>
-            <textarea v-model="goal" rows="5" maxlength="4000" required class="ui-input"
-              placeholder="Какой результат нужен? Какие ограничения и примеры важно учесть?" />
-          </label>
+        <form v-if="!room" class="compose task" @submit.prevent="start">
+          <TeamInput :key="projectId" v-model="goal" v-model:files="files" :project-id="projectId"
+                :members="members" label="Общая задача" placeholder="Что проверить в проекте? Какой результат нужен?" :rows="2" :limit="4000"
+                @busy="preparing=$event" :project="project?.name" v-model:include="include" v-model:access="access"/>
           <p v-if="!models.length || (mode === 'structured' && models.length < 2)" role="status">
             {{ mode === 'structured' ? 'Для независимой проверки нужны две модели.' : 'Добавьте модель для диалога.' }}
             <RouterLink to="/settings/models">Настроить модели</RouterLink>
@@ -327,12 +376,12 @@ async function askParticipant() {
           <p v-else-if="!valid" role="status">Выберите для критика отдельную модель.</p>
           <label v-else class="consent">
             <input v-model="share" type="checkbox" />
-            <span>Разрешаю передать задачу, уточнения и ответы между выбранными профилями
-              ({{ destinations.join(", ") }}). До {{ steps }} шагов за раунд.</span>
+            <span>Разрешаю передать задачу, фрагменты кода, материалы и ответы участникам
+              ({{ destinations.join(", ") }}).<template v-if="!unlimited"> До {{ steps }} шагов за раунд.</template></span>
           </label>
           <footer>
-            <small>Только текст. Без доступа к файлам и командам.</small>
-            <button class="ui-btn ui-btn--filled" :disabled="loading || !share || !valid || !goal.trim()">
+            <small>{{ unlimited ? "До готовности или остановки · бесплатный состав" : "Обсуждение можно остановить в любой момент." }}</small>
+            <button class="ui-btn ui-btn--filled" :disabled="preparing || loading || !share || !valid || !goal.trim()">
               Начать обсуждение <ArrowRight :size="16" />
             </button>
           </footer>
@@ -343,17 +392,28 @@ async function askParticipant() {
               <option value="all">Всем</option>
               <option v-for="r in roles" :key="r.key" :value="r.key">{{ r.title }} · {{ room.profiles[r.key] }}</option>
             </select>
-            <input v-model="note" class="ui-input" maxlength="800"
-              :aria-label="room.status === 'dialogue' ? 'Сообщение команде' : 'Уточнение для ведущего'"
-              :placeholder="room.status === 'dialogue' ? 'Что ещё учесть?' : 'Что ещё учесть ведущему?'" />
-            <button class="ui-btn ui-btn--tonal" :disabled="!note.trim() || loading" aria-label="Передать уточнение">
+            <TeamInput :key="room.id" v-model="note" v-model:files="noteFiles" :project-id="projectId"
+              :members="members" :limit="800" :rows="2" placeholder="Что ещё учесть?"
+              :label="room.status==='dialogue'?'Сообщение команде':'Уточнение для ведущего'"
+              @busy="preparingNote=$event" @mention="id=>{if(room?.mode==='dialogue') target=id}"/>
+            <button class="ui-btn ui-btn--tonal" :disabled="preparingNote || !note.trim() || loading" aria-label="Передать уточнение">
               <Send :size="17" />
             </button>
           </form>
           <article v-if="finalAnswer" class="answer">
             <h2 v-if="room.status === 'completed'"><CheckCheck :size="19" /> Итог после проверки</h2>
             <h2 v-else>Итог без проверки</h2>
-            <p>{{ finalAnswer.text }}</p>
+            <p>{{ answerText }}</p>
+            <template v-for="patch in patches" :key="patch.index">
+              <p v-if="patch.error" role="alert">{{ patch.error }}</p>
+              <details v-else :open="!patch.result">
+                <summary>{{ patch.path }} · {{ patch.result ? (patch.result.error || "Применено") : "Просмотр правки" }}</summary>
+                <pre class="diff">{{ patch.diff }}</pre>
+                <button v-if="patch.result?.copy" class="ui-btn ui-btn--tonal" @click="downloadCopy(patch.result.copy)">Скачать копию</button>
+                <button v-else-if="!patch.result" class="ui-btn ui-btn--tonal" :disabled="loading || room.active"
+                  @click="send('apply',{draft:finalAnswer.seq,index:patch.index,version:room.version})">Применить правку</button>
+              </details>
+            </template>
           </article>
           <article v-else-if="room.status === 'blocked'" class="blocked">
             <h2>Итог не подтверждён</h2>
@@ -380,8 +440,16 @@ async function askParticipant() {
                   <small v-else-if="item.entry.role === 'user'">Вы</small>
                 </div>
                 <p>{{ item.entry.text }}</p>
+                <small v-if="item.entry.sources">{{ item.entry.sources.join(" · ") || "Совпадений нет" }}</small>
               </article>
             </template>
+          </section>
+          <section v-if="room.can_retry && !changed && room.consent?.team" class="compose">
+            <label class="consent"><input v-model="retryShare" type="checkbox"/>
+              Разрешаю повторить шаг с теми же материалами и участниками ({{ teamHosts.join(", ") }}).
+            </label>
+            <button class="ui-btn ui-btn--tonal" :disabled="!retryShare || loading"
+              @click="send('retry',{consent:room.consent.team,share:true})">Повторить шаг</button>
           </section>
           <section v-if="!room.active && room.consent" class="compose follow" aria-label="Продолжить обсуждение">
             <h2><RefreshCw :size="17" /> Продолжить обсуждение</h2>
@@ -398,7 +466,7 @@ async function askParticipant() {
                     <option v-if="!host(proposed[r.key])" :value="proposed[r.key]" disabled>
                       {{ proposed[r.key] }} · недоступен
                     </option>
-                    <option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }} · {{ m.model }}</option>
+                    <option v-for="m in models" :key="m.name" :value="m.name">{{ m.name }}{{ m.model !== m.name ? " · "+m.model : "" }}</option>
                   </select>
                 </label>
               </div>
@@ -409,19 +477,17 @@ async function askParticipant() {
                 : options?.issues?.team || (options ? "Обновите список моделей." : "Проверяем состав…") }}
             </p>
             <template v-else>
-              <label class="ui-field">
-                <b>Что изменить, добавить или учесть дальше?</b>
-                <textarea v-model="follow" rows="3" maxlength="4000" class="ui-input"
-                  placeholder="Например: оцените риски по срокам и стоимости" />
-              </label>
+              <TeamInput :key="room.id" v-model="follow" v-model:files="followFiles" :project-id="projectId"
+                :members="roster(proposed,nextTeam)" label="Что изменить, добавить или учесть дальше?" placeholder="Например, проверьте связанные тесты" :rows="3" :limit="4000"
+                @busy="preparingFollow=$event" />
               <label class="consent">
                 <input v-model="followShare" type="checkbox" />
-                <span>Разрешаю передать задачу, уточнения и ответы между выбранными профилями
-                  ({{ teamHosts.join(", ") }}). До {{ options?.steps ?? (room.mode === "dialogue" ? 12 : 6) }} шагов за раунд.</span>
+                <span>Разрешаю передать задачу, уточнения и ответы между выбранными профилями, включая материалы
+                  ({{ teamHosts.join(", ") }}).<template v-if="!options?.unlimited"> До {{ options?.steps ?? (room.mode === "dialogue" ? 12 : 6) }} шагов за раунд.</template></span>
               </label>
               <footer>
                 <small>Осталось раундов: {{ room.rounds_left }}. Прежние ответы и уточнения остаются в истории.</small>
-                <button class="ui-btn ui-btn--filled" :disabled="loading || !followShare || !follow.trim()"
+                <button class="ui-btn ui-btn--filled" :disabled="preparingFollow || loading || !followShare || !follow.trim()"
                   @click="continueDiscussion">
                   Продолжить <ArrowRight :size="16" />
                 </button>
@@ -440,11 +506,9 @@ async function askParticipant() {
               {{ room.issues?.[asked] || "Достигнут предел вопросов. Начните новую задачу." }}
             </p>
             <template v-else>
-              <label class="ui-field">
-                <b>Вопрос</b>
-                <textarea v-model="question" rows="2" maxlength="2000" class="ui-input"
-                  placeholder="Что уточнить у участника?" />
-              </label>
+              <TeamInput :key="room.id" v-model="question" v-model:files="questionFiles" :project-id="projectId"
+                :members="members" label="Вопрос" placeholder="Что уточнить у участника?" :rows="2" :limit="2000"
+                @busy="preparingQuestion=$event" @mention="asked=$event"/>
               <label class="consent">
                 <input v-model="questionShare" type="checkbox" />
                 <span>Разрешаю передать вопрос и материалы только профилю «{{ room.profiles[asked] }}»
@@ -452,7 +516,7 @@ async function askParticipant() {
               </label>
               <footer>
                 <small>Отвечает только выбранный участник. Остальным ответ не пересылается.</small>
-                <button class="ui-btn ui-btn--tonal" :disabled="loading || !questionShare || !question.trim()"
+                <button class="ui-btn ui-btn--tonal" :disabled="preparingQuestion || loading || !questionShare || !question.trim()"
                   @click="askParticipant">
                   Спросить
                 </button>
@@ -467,19 +531,34 @@ async function askParticipant() {
 </template>
 
 <style scoped>
-.choose { display: grid; justify-items: start; gap: 12px; }
+.choose { gap: 4px; padding: 4px; }
+.choose button { color: var(--accent); min-height: 37px; font-size: 14px; font-weight: 600; }
+.team-head h1 { font-size: 25px; letter-spacing: -.5px; }
+.team-head .project { font-size: 13px; margin-bottom: 3px; }
+.team .picking .member { gap: 5px; padding: 12px 16px; }
+.team .picking select { padding: 0 22px 0 0; min-height: 25px; background-color: transparent; border: none; background-position: right center; font-size: 15px; }
+.team .task { padding: 16px 20px; gap: 14px; }
+.task .consent { border-top: 1px solid var(--border); padding-top: 15px; }
+.task footer button { font-weight: 600; padding-inline: 16px; }
+@container (max-width: 450px) {
+  .team .task { padding: 12px; }
+  .choose { width:100%; border-radius: 16px; flex-wrap: nowrap; }
+  .choose button { flex: 1; font-size: 12px; justify-content:center; padding: 4px 6px; border-radius: 13px; }
+}
 .choose [aria-pressed="true"] { background: var(--accent); color: var(--accent-contrast); }
 .note select { flex: 0 1 210px; }
 .team {
   --role-color: var(--info);
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
+  max-width: 950px;
   padding-top: 24px;
   overflow-wrap: anywhere;
   container-type: inline-size;
 }
 .team > * { flex: none; }
+.diff { max-height:360px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
 .team-head, .project, footer, .entry, h2, .history, .state, .who, .note {
   display: flex;
   gap: 8px;
@@ -490,7 +569,6 @@ async function askParticipant() {
 .project, .state { font-weight: 600; color: var(--accent); font-size: 14px; }
 h2 { font-size: 17px; }
 small, .history { font-size: 13px; color: var(--text-muted); font-weight: 400; }
-.intro { color: var(--text-muted); max-width: 65ch; }
 .members { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .member, .compose, .answer, .feed article {
   background: var(--surface);

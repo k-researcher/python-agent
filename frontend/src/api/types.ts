@@ -105,6 +105,7 @@ export interface PublicConfig {
   llm_profiles: Array<{
     kind?: string;
     team_dialogue_steps?: number;
+    team_free?: boolean;
     name: string;
     model: string;
     destination: string;

@@ -355,3 +355,93 @@ test("своя роль, повторное назначение и итог б�
   await expect(page.getByText("Нужно три рейса")).toHaveCount(1);
   expect(calls).toBe(1);
 });
+
+
+test("team sources, dynamic mentions and unlimited free profiles", async ({ page }, info) => {
+  const width = viewportWidthOf(info);
+  await seedApp(page, themeOf(info), panelStateForWidth(width));
+  await installRoutes(page);
+  await installWsMock(page);
+  const profiles = ["Atlas", "North", "Elm"].map(name=>({name,model:name,configured:true,team_free:true,destination:"example.org"}));
+  await page.route("**/api/config/public", route => route.fulfill({json:{
+    ...mockConfig,team_enabled:true,models_checksum:"revision",llm_profiles:profiles,
+  }}));
+  await page.route("**/api/projects/p1/team/directory", route=>route.fulfill({json:{path:route.request().postDataJSON().value}}));
+  await page.route("**/api/projects/p1/team/link", route=>route.fulfill({json:{name:"example.org",text:"https://example.org/api/payments\nAPI",kind:"Страница"}}));
+  await page.route("**/api/projects/p1/team/attachment", route=>route.fulfill({json:{name:"events.csv",text:"id,amount",kind:"Текст"}}));
+  let received = false;
+  await page.route("**/api/projects/p1/team", route=>{
+    if(route.request().method()==="GET") return route.fulfill({json:[]});
+    expect(route.request().postDataJSON()).toMatchObject({
+      project_context:true,project_access:"review",unlimited:true,
+      directories:["/work/contracts","/work/tests"], directory_access:["read","auto"],
+      copy_access:["read","read"],goal:"@North проверьте повторное зачисление платежа.",
+    });
+    received=true;
+    return route.fulfill({json:{id:"ok",goal:"Задача",status:"completed",version:1,active:false,
+      profiles:{analyst:"Atlas",critic:"North",lead:"Elm"},events:[]}});
+  });
+  await page.goto("/team/p1");
+  await expect(page.getByLabel("Проект · Demo project")).toBeChecked();
+  const goal=page.getByLabel("Общая задача");
+  await goal.fill("@No");
+  await page.getByRole("button",{name:/@North/}).click();
+  await goal.pressSequentially(" проверьте повторное зачисление платежа.");
+  await page.getByLabel("Доступ к проекту").selectOption("review");
+  const consent=page.getByRole("checkbox",{name:/Разрешаю передать/});
+  await consent.check();
+  for(const folder of ["/work/contracts","/work/tests"]){
+    await page.getByRole("button",{name:"Папка по пути"}).click();
+    await page.getByLabel("Путь к папке").fill(folder);
+    await page.getByRole("button",{name:"Добавить папку"}).click();
+    await expect(page.getByText(folder,{exact:true})).toBeVisible();
+  }
+  await expect(consent).not.toBeChecked();
+  await page.getByLabel("Доступ · /work/tests").selectOption("auto");
+  await page.locator('input[type=file]').last().setInputFiles({name:"events.csv",mimeType:"text/csv",buffer:Buffer.from("id,amount")});
+  await expect(page.getByText("events.csv")).toBeVisible();
+  await page.getByRole("button",{name:"Ссылка",exact:true}).click();
+  await page.getByLabel("Адрес страницы").fill("https://example.org");
+  await page.getByRole("button",{name:"Загрузить страницу"}).click();
+  await expect(page.getByText("https://example.org/api/payments", {exact:true})).toBeVisible();
+  await expect(page.getByText(/До готовности или остановки/)).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+  if(process.env.TEAM_PREVIEW && info.project.name==="desktop-mint") {
+    await page.setViewportSize({ width:1700, height:900 });
+    await consent.check();
+    await page.locator(".team").screenshot({path:process.env.TEAM_PREVIEW});
+  }
+  await consent.check();
+  await page.getByRole("button",{name:"Начать обсуждение"}).click();
+  await expect.poll(()=>received).toBe(true);
+});
+
+
+test("отображает подтверждённый вариант и применяет просмотренную правку однократно", async ({page}, info)=>{
+  await seedApp(page,themeOf(info),panelStateForWidth(viewportWidthOf(info)));
+  await installRoutes(page);
+  await installWsMock(page);
+  await page.route("**/api/config/public",route=>route.fulfill({json:{...mockConfig,team_enabled:true}}));
+  const room={
+    goal:"Исправить сумму", id:"room", status:"completed", active:false, version:6,
+    profiles:{analyst:"default",critic:"fast",lead:"default"},
+    events:[
+      {kind:"draft",role:"lead",seq:5,text:"```team-edit\n[]\n```\nПояснение",patches:[{access:"review",path:"calc.py",diff:"-x=1\n+x=2"}]},
+      {kind:"review",role:"critic",seq:6,text:"Верно",verdict:"accept",responds_to:[5]},
+    ],
+  };
+  await page.route("**/api/projects/p1/team",route=>route.fulfill({json:[room]}));
+  await page.route("**/api/projects/p1/team/room",route=>route.fulfill({json:room}));
+  await page.route("**/api/projects/p1/team/room/apply",route=>{
+    expect(route.request().postDataJSON()).toMatchObject({draft:5,index:0,version:6});
+    return route.fulfill({json:{...room,version:7,events:[...room.events,
+      {kind:"applied",role:"system",text:"Правка применена.",seq:7,applied:[{draft:5,index:0}]},
+    ]}});
+  });
+  await page.goto("/team/p1");
+  await expect(page.getByText("Пояснение",{exact:true})).toBeVisible();
+  await expect(page.getByText(/\+x=2/)).toBeVisible();
+  await page.getByRole("button",{name:"Применить правку"}).click();
+  await expect(page.getByText("calc.py · Применено")).toBeVisible();
+  await expect(page.getByRole("button",{name:"Применить правку"})).toHaveCount(0);
+});
