@@ -31,12 +31,14 @@ test.describe("session view", () => {
     await assertComposerGeometry(page);
   });
 
-  test("session shows its model, fixed role, reasoning and status in the header", async ({ page }, testInfo) => {
+  test("session shows its model, editable role, reasoning and status in the header", async ({ page }, testInfo) => {
     await openSessionViaSidebar(page, testInfo, "s1");
     await assertComposerGeometry(page);
-    await expect(page.getByTestId("agent-controls").getByTestId("session-mode")).toHaveText("Разработчик");
+    const mode = page.getByTestId("agent-controls").getByTestId("session-mode-select");
+    await expect(mode).toHaveValue("dev");
+    await expect(mode.locator("option:checked")).toHaveText("Разработчик");
     await expect(page.getByTestId("agent-controls").getByTestId("session-model-select")).toHaveValue("default");
-    await expect(page.getByTestId("agent-controls").locator("select")).toHaveCount(2);
+    await expect(page.getByTestId("agent-controls").locator("select")).toHaveCount(3);
     await expect(page.getByTestId("session-status")).toHaveText("Готова");
   });
 
@@ -101,6 +103,8 @@ test.describe("session view", () => {
     await expect(button).toBeFocused();
     await button.press("Enter");
     await expect(model).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("session-mode-select")).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(effort).toBeFocused();
     await page.keyboard.press("Tab");

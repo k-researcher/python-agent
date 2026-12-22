@@ -12,6 +12,7 @@ from agent.tools.agent_status import AgentStatusTool
 from agent.tools.base import RiskLevel, Tool, ToolContext, ToolError
 from agent.tools.builtin import BUILTIN_TOOLS
 from agent.tools.check_tools import RunChecksTool
+from agent.tools.git_actions import GitIndexTool
 from agent.tools.git_tools import GitDiffTool, GitLogTool, GitShowTool, GitStatusTool
 from agent.tools.knowledge import knowledge_tools
 from agent.tools.patch_tools import ApplyPatchTool, EditByLinesTool
@@ -44,6 +45,7 @@ class ToolRegistry:
                 ApplyPatchTool(),
                 EditByLinesTool(),
                 GitStatusTool(),
+                GitIndexTool(),
                 GitDiffTool(),
                 GitLogTool(),
                 GitShowTool(),

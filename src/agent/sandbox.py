@@ -127,6 +127,7 @@ class SandboxPolicy:
     runtime_read_paths: tuple[str, ...] = field(default_factory=runtime_paths)
     project_access: Literal["normal", "read", "approved"] = "normal"
     hidden_project: Path | None = None
+    git_access: Literal["none", "index", "refs", "tree"] = "none"
 
 
 @functools.cache
@@ -192,6 +193,7 @@ def profile(
     *,
     allow_network: bool = False,
     project_access: Literal["normal", "read", "approved"] = "normal",
+    git_access: Literal["none", "index", "refs", "tree"] = "none",
 ) -> str:
     """Return a deny-by-default sandbox-exec profile for one command."""
     # The temporary directory is used exactly as checked: no new path resolution here, so a
@@ -242,6 +244,22 @@ def profile(
                 r'credentials[.]json|id_rsa|id_ed25519|[.]netrc|[.]npmrc|[.]pypirc)$"))',
             ]
         )
+    if git_access != "none":
+        # Only the validated Git runner requests these grants. Shell commands never do.
+        git = project_root / ".git"
+        if git_access == "index":
+            paths = [str(git / name) for name in ("index", "index.lock")]
+            lines.append(f"(allow file-write* {_filters('literal', paths)})")
+            lines.append(f"(allow file-write* (subpath {_quote(str(git / 'objects'))}))")
+        else:
+            lines.append(f"(allow file-write* (subpath {_quote(str(git))}))")
+            for name in ("config", "hooks", "info"):
+                lines.append(f"(deny file-write* (subpath {_quote(str(git / name))}))")
+        if git_access == "tree":
+            lines.append(
+                r'(deny file-write* (regex #"/([.]gitmodules|[.]gitattributes|[.]github|'
+                r'[.]gitlab|[.]venv|node_modules)(/|$)"))'
+            )
     if allow_network:
         lines.append("(allow network*)")
         # Native TLS clients ask this service to verify certificate trust.
@@ -308,6 +326,7 @@ def prepare(
         read_paths,
         allow_network=policy.allow_network,
         project_access=policy.project_access,
+        git_access=policy.git_access,
     )
     if policy.hidden_project is not None:
         # A runtime prefix may overlap the original checkout. Never expose it to a copy.

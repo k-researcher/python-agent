@@ -1,6 +1,4 @@
-/* Design tokens. A warm palette: cream light theme by default; warm dark via
-   prefers-color-scheme (unless data-theme="light") and via data-theme="dark".
-   Every text colour has a contrast of at least 4.5:1 on --bg, --surface and --bg-subtle. */
+/* Цвета интерфейса и размеры элементов. */
 
 :root {
   color-scheme: light;
@@ -43,9 +41,9 @@
     "Liberation Mono", "Courier New", monospace;
 }
 
-/* Dark theme by system preference, unless the user pinned the light theme. */
+/* Dark theme by system preference, only without an explicit selection. */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme]) {
     color-scheme: dark;
 
     --bg: #1b1714;
@@ -87,4 +85,27 @@
 
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.4);
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%23a8988a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+:root[data-theme="mint"] {
+  color-scheme: light;
+  --bg: #f2f5f4;
+  --bg-subtle: #e6f0ec;
+  --surface: #ffffff;
+  --border: #d7e2de;
+  --text: #152e38;
+  --text-muted: #566970;
+  --accent: #145741;
+  --accent-contrast: #ffffff;
+  --link: #245c49;
+  --info: #176891;
+  --success: #16734e;
+  --warning: #92502d;
+  --danger: #a53d36;
+  --code-bg: #152e38;
+  --code-raised: #213d47;
+  --code-text: #e6f0ec;
+  --code-muted: #a6c3ba;
+  --shadow: 0 1px 2px rgba(21, 46, 56, 0.05), 0 8px 24px rgba(21, 46, 56, 0.08);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%23566970' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }

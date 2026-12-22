@@ -5,7 +5,8 @@ export const BASE_URL =
 
 export const widths = [390, 760, 1100, 1440];
 
-export function themeOf(info: TestInfo): "light" | "dark" {
+export function themeOf(info: TestInfo): "light" | "dark" | "mint" {
+  if (info.project.name.endsWith("-mint")) return "mint";
   return info.project.name.endsWith("-dark") ? "dark" : "light";
 }
 
@@ -112,7 +113,7 @@ export const mockMessages = [
 
 export async function seedApp(
   page: Page,
-  theme: "light" | "dark",
+  theme: "light" | "dark" | "mint",
   panels: PanelState | null,
 ): Promise<void> {
   await page.addInitScript(
@@ -371,12 +372,15 @@ export function rectsOverlap(
   );
 }
 
-export async function assertThemeApplied(page: Page, theme: "light" | "dark"): Promise<void> {
+export async function assertThemeApplied(page: Page, theme: "light" | "dark" | "mint"): Promise<void> {
   const applied = await page.evaluate(() => ({
     attr: document.documentElement.getAttribute("data-theme"),
     bg: getComputedStyle(document.body).backgroundColor,
   }));
-  if (theme === "dark") {
+  if (theme === "mint") {
+    expect(applied.attr).toBe("mint");
+    expect(applied.bg).toBe("rgb(242, 245, 244)");
+  } else if (theme === "dark") {
     expect(applied.attr).toBe("dark");
     // --bg of the warm dark theme: #1b1714.
     expect(applied.bg).toBe("rgb(27, 23, 20)");

@@ -19,38 +19,15 @@ export default defineConfig({
     screenshot: "only-on-failure",
     video: "retain-on-failure",
   },
-  projects: [
-    {
-      name: "desktop-light",
-      use: { viewport: { width: 1440, height: 900 }, colorScheme: "light" },
-    },
-    {
-      name: "desktop-dark",
-      use: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
-    },
-    {
-      name: "laptop-light",
-      use: { viewport: { width: 1100, height: 800 }, colorScheme: "light" },
-    },
-    {
-      name: "laptop-dark",
-      use: { viewport: { width: 1100, height: 800 }, colorScheme: "dark" },
-    },
-    {
-      name: "tablet-light",
-      use: { viewport: { width: 760, height: 800 }, colorScheme: "light" },
-    },
-    {
-      name: "tablet-dark",
-      use: { viewport: { width: 760, height: 800 }, colorScheme: "dark" },
-    },
-    {
-      name: "mobile-light",
-      use: { viewport: { width: 390, height: 844 }, colorScheme: "light" },
-    },
-    {
-      name: "mobile-dark",
-      use: { viewport: { width: 390, height: 844 }, colorScheme: "dark" },
-    },
-  ],
+  projects: Object.entries({
+    desktop: { width: 1440, height: 900 },
+    laptop: { width: 1100, height: 800 },
+    tablet: { width: 760, height: 800 },
+    mobile: { width: 390, height: 844 },
+  }).flatMap(([size, viewport]) =>
+    (["light", "dark", "mint"] as const).map((theme) => ({
+      name: `${size}-${theme}`,
+      use: { viewport, colorScheme: theme === "light" ? "light" as const : "dark" as const },
+    })),
+  ),
 });

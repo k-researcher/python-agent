@@ -595,3 +595,42 @@ class AuthBootstrapCode(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TeamRole(Base):
+    """Роль из библиотеки личного проекта. Начатые раунды имеют свою копию."""
+
+    __tablename__ = "team_roles"
+    __table_args__ = (UniqueConstraint("project_id", "name_key", name="uq_team_role_name"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(60))
+    name_key: Mapped[str] = mapped_column(String(180))
+    instruction: Mapped[str] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class TeamRoom(Base):
+    """Личное обсуждение с ограничением числа ходов и уточнений пользователя."""
+
+    __tablename__ = "team_rooms"
+    __table_args__ = (
+        UniqueConstraint("owner", "request_id", name="uq_team_request"),
+        UniqueConstraint("slot", name="uq_team_slot"),
+        Index("ix_team_history", "owner", "project_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    owner: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id_hash", ondelete="CASCADE"))
+    request_id: Mapped[str] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    goal: Mapped[str] = mapped_column(Text)
+    profiles: Mapped[dict[str, str]] = mapped_column(JSON)
+    revision: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(20), default="parallel")
+    # Только одна активная команда на встроенный сервер. Завершённые освобождают место.
+    slot: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    events: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)

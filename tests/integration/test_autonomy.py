@@ -69,7 +69,12 @@ def test_edit_inside_project_without_confirmation(tmp_path: Path, monkeypatch):
         assert client.get(url).json()["enabled"] is False
         assert client.put(url, json={"enabled": True}).status_code == 200
         assert client.put(url, json={"enabled": False}).status_code == 409
-        assert client.put(url, json={"enabled": True, "push": "allow"}).status_code == 422
+        rules = client.get(url).json()
+        for key, value in rules.items():
+            if value in ("ask", "deny", "allow"):
+                rules[key] = "allow"
+        assert client.put(url, json=rules).status_code == 200
+        assert client.get(url).json()["push"] == "allow"
         sid = start(client, pid)
         wait_for_status(client, sid, "completed")
         assert client.get(f"/api/sessions/{sid}/approvals").json() == []
@@ -77,13 +82,25 @@ def test_edit_inside_project_without_confirmation(tmp_path: Path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "command", ["git commit -m msg", "git -C . push", "/usr/bin/git push --force"]
+    "command",
+    [
+        "git commit -m msg",
+        "git -C . push",
+        "/usr/bin/git push --force",
+        "git merge dev",
+        "git rebase dev",
+        "git cherry-pick dev",
+        "git reset --hard",
+        "git clean -fd",
+    ],
 )
 def test_publication_blocked_before_approval(tmp_path, monkeypatch, command):
     monkeypatch.setattr(supervisor, "llm", Scenario(("shell", {"command": command})))
     with authed_client() as client:
         pid, url = project(client, tmp_path)
-        client.put(url, json={"enabled": True}).raise_for_status()
+        client.put(
+            url, json={"enabled": True, "commit": "deny", "history": "deny"}
+        ).raise_for_status()
         sid = start(client, pid)
         wait_for_status(client, sid, "completed")
         assert "Запрещено" in client.get(f"/api/sessions/{sid}/messages").text
@@ -461,3 +478,97 @@ def test_stop_ends_a_running_copy_command(tmp_path, monkeypatch):
             time.sleep(0.02)
         assert not list(copies.glob("check-*"))
         assert not sleeping()
+
+
+@pytest.mark.skipif(not sandbox.available(), reason="macOS sandbox required")
+def test_git_index_in_real_repository(tmp_path, monkeypatch):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    (tmp_path / "other").write_text("already staged")
+    git("add", "other")
+    (tmp_path / "selected.py").write_text("print(1)")
+    (tmp_path / "scratch").write_text("not selected")
+    (tmp_path / ".env").write_text("PRIVATE_MARKER")
+    calls = [
+        ("shell", {"command": "git status --short"}),
+        ("shell", {"command": "git add -- selected.py"}),
+        ("shell", {"command": "git diff --cached --stat"}),
+        ("shell", {"command": "git restore --staged -- selected.py"}),
+        ("git_index", {"action": "stage", "paths": ["selected.py"]}),
+        ("shell", {"command": "git diff --cached --check"}),
+    ]
+    monkeypatch.setattr(supervisor, "llm", Scenario(*calls))
+    with authed_client() as client:
+        pid, url = project(client, tmp_path)
+        client.put(url, json={"enabled": True}).raise_for_status()
+        sid = start(client, pid)
+        wait_for_status(client, sid, "completed", timeout=40)
+        assert not client.get(f"/api/sessions/{sid}/approvals?pending_only=false").json()
+        messages = client.get(f"/api/sessions/{sid}/messages").json()
+        assert "PRIVATE_MARKER" not in str(messages)
+        assert all(r["success"] for r in tool_results(client, sid)), tool_results(client, sid)
+        assert git("diff", "--cached", "--name-only").splitlines() == ["other", "selected.py"], str(
+            messages
+        )[-1800:]
+        assert (tmp_path / "selected.py").read_text() == "print(1)"
+
+
+@pytest.mark.parametrize("change", ["rights", "file"])
+def test_git_approval_invalidated(tmp_path, monkeypatch, change):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    path = tmp_path / "file"
+    path.write_text("original")
+    monkeypatch.setattr(supervisor, "llm", Scenario(("shell", {"command": "git add -- file"})))
+    with authed_client() as client:
+        pid, url = project(client, tmp_path)
+        saved = client.put(url, json={"enabled": True, "git_index": "ask"}).json()
+        sid = start(client, pid)
+        wait_for_status(client, sid, "awaiting_confirmation")
+        approval = client.get(f"/api/sessions/{sid}/approvals").json()[0]
+        if change == "rights":
+            client.put(url, json={**saved, "git_index": "deny"}).raise_for_status()
+        else:
+            path.write_text("different")
+        client.post(
+            "/api/approvals/" + approval["id"], json={"decision": "approve"}
+        ).raise_for_status()
+        wait_for_status(client, sid, "completed")
+        assert not subprocess.check_output(["git", "ls-files"], cwd=tmp_path)
+        assert not tool_results(client, sid)[0]["success"]
+
+
+def test_commit_approval_invalidated_when_index_changes(tmp_path, monkeypatch):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    path = tmp_path / "report.txt"
+    path.write_text("reviewed")
+    git("add", "--", "report.txt")
+    monkeypatch.setattr(
+        supervisor, "llm", Scenario(("shell", {"command": "git commit -m reviewed"}))
+    )
+    with authed_client() as client:
+        pid, url = project(client, tmp_path)
+        client.put(url, json={"enabled": True, "commit": "ask"}).raise_for_status()
+        sid = start(client, pid)
+        wait_for_status(client, sid, "awaiting_confirmation")
+        approval = client.get(f"/api/sessions/{sid}/approvals").json()[0]
+        path.write_text("changed after review")
+        git("add", "--", "report.txt")
+        client.post(
+            "/api/approvals/" + approval["id"], json={"decision": "approve"}
+        ).raise_for_status()
+        wait_for_status(client, sid, "completed")
+        result = tool_results(client, sid)[0]
+        assert not result["success"]
+        assert "Изменились права, путь или параметры" in result["error"]
+        assert git("show", ":report.txt") == "changed after review"
+        assert (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=tmp_path, capture_output=True
+            ).returncode
+            != 0
+        )

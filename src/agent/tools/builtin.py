@@ -490,16 +490,11 @@ class ShellTool(Tool):
         command = shlex.split(str(arguments["command"]))
         if not command:
             raise ToolError("Command is empty")
-        if restricted_files.get() and command in (["git", "diff"], ["git", "status"]):
-            from agent.tools.git_tools import GitDiffTool, GitStatusTool
+        program = Path(command[0]).name.lower().removesuffix(".exe")
+        if restricted_files.get() and program in {"git", "git-commit", "git-push"}:
+            from agent.tools.git_actions import execute_git, parse_git
 
-            if command[1] == "diff":
-                output = (await GitDiffTool().execute(context, {}))["diff"]
-            else:
-                import json
-
-                output = json.dumps(await GitStatusTool().execute(context, {}), ensure_ascii=False)
-            return {"stdout": output, "stderr": "", "exit_code": 0, "truncated": False}
+            return await execute_git(context, parse_git([program, *command[1:]]))
         if context.isolated_commands:
             from agent.isolated_checks import command_copy, python_command
 

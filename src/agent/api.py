@@ -75,6 +75,7 @@ from agent.session_budget_store import (
     resolve_budget_limits,
 )
 from agent.session_service import apply_pending_mode, create_session_record
+from agent.team_runtime import dialogue_limit, free_of_charge
 from agent.usage_ledger import summarize_session_usage
 from agent.workspace_service import WorkspaceAccessDenied, require_session_access
 
@@ -216,6 +217,11 @@ async def public_config(request: Request, db: AsyncSession = Depends(get_db)) ->
     registry = EngineRegistry(profiles)
     actor = getattr(request.state, "actor_user_id", None)
     return {
+        "team_enabled": (
+            settings.team_enabled
+            and settings.execution_mode == "embedded"
+            and bool(getattr(request.state, "auth_id", None))
+        ),
         "engine_profiles": [
             {"id": name, "status": "available" if registry.available(name) else "unavailable"}
             for name, profile in profiles.items()
@@ -251,6 +257,14 @@ async def public_config(request: Request, db: AsyncSession = Depends(get_db)) ->
                 "provider": model.provider_id,
                 "kind": model.kind,
                 "destination": urlsplit(model.base_url).hostname or "",
+                **(
+                    {
+                        "team_dialogue_steps": dialogue_limit(model),
+                        "team_free": free_of_charge(model),
+                    }
+                    if settings.team_enabled
+                    else {}
+                ),
                 "configured": model.configured,
                 "context_window": model.context_window,
                 "max_tokens": model.max_tokens,

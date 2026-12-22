@@ -13,6 +13,7 @@ import {
   MoreHorizontal,
   Plus,
   Settings,
+  UsersRound,
 } from "lucide-vue-next";
 import type { SessionNode } from "./types";
 import { statusDotClass } from "./status";
@@ -23,6 +24,8 @@ const props = withDefaults(
     selectedProjectId: string | null;
     tree: SessionNode[];
     selectedSessionId: string | null;
+    teamEnabled?: boolean;
+    teamActive?: boolean;
     isCreatingProject?: boolean;
     showCreateForm?: boolean;
     isDeletingProject?: boolean;
@@ -42,6 +45,7 @@ const emit = defineEmits<{
   selectProject: [id: string];
   selectSession: [id: string];
   createProject: [{ name: string; rootPath: string }];
+  openTeam: [];
   newSession: [];
   openSettings: [section?: "skills"];
   signOut: [];
@@ -506,6 +510,17 @@ function isSelected(item: VisNode): boolean {
       <p v-if="projects.length === 0" class="muted left-sidebar__hint">Нет проектов</p>
     </section>
 
+    <button
+      v-if="teamEnabled && selectedProjectId"
+      type="button"
+      class="team-link"
+      :aria-current="teamActive ? 'page' : undefined"
+      @click="emit('openTeam')"
+    >
+      <UsersRound :size="18" aria-hidden="true" />
+      Командная работа
+    </button>
+
     <section class="left-sidebar__section left-sidebar__section--grow">
       <div class="sidebar-heading">
         <span class="sidebar-heading__title">Сессии</span>
@@ -629,6 +644,26 @@ function isSelected(item: VisNode): boolean {
   flex-direction: column;
   height: 100%;
   min-height: 0;
+}
+
+.team-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 10px;
+  margin: 4px 8px;
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-weight: 600;
+}
+
+.team-link:hover,
+.team-link[aria-current] {
+  background: var(--bg-subtle);
+  border-color: var(--accent);
 }
 
 .left-sidebar__section {

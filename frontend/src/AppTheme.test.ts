@@ -173,6 +173,10 @@ describe("App Theme Management", () => {
     expect(storage[THEME_KEY]).toBe("dark");
 
     await topbar.trigger("click");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("mint");
+    expect(storage[THEME_KEY]).toBe("mint");
+
+    await topbar.trigger("click");
     expect(document.documentElement.getAttribute("data-theme")).toBe("light");
     expect(storage[THEME_KEY]).toBe("light");
 

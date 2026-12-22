@@ -13,7 +13,7 @@ test.describe("theme", () => {
   test("theme toggle persists on reload", async ({ page }, info) => {
     await openApp(page, info, { cold: true });
     await expect(page.getByTestId("composer-input")).toBeVisible();
-    const target = themeOf(info) === "light" ? "dark" : "light";
+    const target = ({ light: "dark", dark: "mint", mint: "light" } as const)[themeOf(info)];
     await page.locator("[data-theme-toggle]").click();
     await assertThemeApplied(page, target);
     await expect.poll(() => page.evaluate(() => localStorage.getItem("agent:theme")))

@@ -122,6 +122,8 @@ def _info(
 def classify_http_error(status: int, body: str) -> ProviderErrorInfo:
     """Classify an HTTP error response into a typed, safe provider error."""
     code, type_, message = parse_error_body(body)
+    if not code and type_ in {"insufficient_quota", "quota_exceeded", "billing_hard_limit_reached"}:
+        code = type_
     message = redact(message or body)[:500]
     if _is_context_marker(code) or _is_context_marker(type_):
         return _info(LLMErrorKind.context_overflow, status, code, message, False)

@@ -19,10 +19,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from agent.models import Approval, Project, Session, ToolCall
 from agent.security import restricted_path
 from agent.tools.base import RiskLevel, ToolContext, ToolError, source_digest
+from agent.tools.git_actions import commit_version, index_action, parse_git, validate_paths
 from agent.tools.patch_tools import apply_hunks, parse_unified_diff, preview_lines
 
 Action = Literal["allow", "ask", "deny"]
-Manual = Literal["ask", "deny"]
 READS = {"read_file", "read_many", "list_dir", "search_files", "glob", "excel_read", "excel_sheets"}
 WRITES = {"write_file", "edit_file", "edit_by_lines", "multi_edit", "apply_patch", "remove_file"}
 GIT_READS = {"git_status", "git_diff", "git_log", "git_show"}
@@ -41,15 +41,27 @@ class Rules(BaseModel):
     edit: Action = "allow"
     checks: Action = "allow"
     git_read: Action = "allow"
-    delete: Manual = "ask"
-    overwrite: Manual = "ask"
-    shell: Manual = "ask"
-    external: Manual = "ask"
-    commit: Manual = "deny"
-    push: Manual = "deny"
-    child: Manual = "ask"
+    delete: Action = "ask"
+    overwrite: Action = "ask"
+    shell: Action = "ask"
+    external: Action = "ask"
+    git_index: Action = "allow"
+    git_bulk: Action = "ask"
+    commit: Action = "ask"
+    history: Action = "ask"
+    git_reset: Action = "deny"
+    push: Action = "deny"
+    child: Action = "ask"
     blocked_programs: list[str] = Field(default_factory=list, max_length=64)
     write_paths: list[str] | None = Field(default=None, max_length=128)
+
+    @classmethod
+    def saved(cls, raw: dict[str, Any] | None) -> Rules:
+        # Existing projects used the commit rule for both commits and history.
+        values = dict(raw or {})
+        if "commit" in values:
+            values.setdefault("history", values["commit"])
+        return cls.model_validate(values)
 
     @field_validator("write_paths")
     @classmethod
@@ -219,22 +231,11 @@ def _review_write(
     return applied, digest.hexdigest()
 
 
-def _git_verb(words: list[str]) -> str:
-    """The subcommand of a git call: global options and their values come first."""
-    takes_value = False
-    for word in words:
-        if takes_value:
-            takes_value = False
-        elif word in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}:
-            takes_value = True
-        elif not word.startswith("-"):
-            return word
-    return ""
-
-
 def classify(root: Path, name: str, args: dict[str, Any], risk: str) -> str:
     if name in READS | WRITES:
         return file_rule(root, name, args)
+    if name == "git_index":
+        return "git_index"
     if name in GIT_READS:
         for path in args.get("paths", []):
             target(root, path)
@@ -254,22 +255,8 @@ def classify(root: Path, name: str, args: dict[str, Any], risk: str) -> str:
     if not words:
         raise ToolError("Пустая команда")
     program = Path(words[0]).name.lower().removesuffix(".exe")
-    if words in (["git", "diff"], ["git", "status"]):
-        return "git_read"
     if program in {"git", "git-commit", "git-push"}:
-        verb = program.removeprefix("git-") if program != "git" else _git_verb(words[1:])
-        if verb in {"push", "send-pack"}:
-            return "push"
-        if verb in {"commit", "commit-tree", "update-ref", "rebase", "merge", "cherry-pick", "tag"}:
-            return "commit"
-        if verb in {"clean", "reset", "restore", "checkout", "switch"}:
-            return "delete"
-        if risk != RiskLevel.read_only.value:
-            # The copy has no repository: a failed command would explain nothing.
-            raise ToolError(
-                "Git в одноразовой копии недоступен. Для чтения используйте git_status, "
-                "git_diff, git_log и git_show. Изменить репозиторий командой агент не может."
-            )
+        return parse_git([program, *words[1:]]).rule
     if program in {"rm", "rmdir", "unlink", "del", "remove-item"}:
         return "delete"
     if risk == RiskLevel.read_only.value:
@@ -310,6 +297,13 @@ def stamp(
             )
     applied = {rule}
     version = None
+    if rule == "git_index":
+        operation = (
+            index_action(args) if name == "git_index" else parse_git(shlex.split(args["command"]))
+        )
+        version = validate_paths(root, operation, rules.write_paths)
+    if rules.write_paths is not None and rule in {"git_bulk", "history", "git_reset"}:
+        raise ToolError("У проекта ограничена область записи. Укажите отдельные файлы.")
     if name in WRITES:
         applied, version = _review_write(rules, root, name, args, rule)
         for candidate in ("delete", "overwrite"):
@@ -335,10 +329,14 @@ def stamp(
             rule, action = "blocked_programs", "deny"
         elif rule == "copy" and rules.shell == "deny":
             action = "deny"
+    if (name in GIT_READS or name == "git_index") and "git" in rules.blocked_programs:
+        rule, action = "blocked_programs", "deny"
     if name == "apply_patch" and rules.edit == "deny":
         action = "deny"
     if rule == "overwrite" and rules.edit == "deny":
         action = "deny"
+    if rule == "commit" and action != "deny":
+        version = commit_version(root)
     payload = [project.id, str(root), session_id, call_id, name, args, risk, rules.revision]
     if version:
         payload.append(version)
@@ -353,7 +351,7 @@ async def current_policy(db: AsyncSession, session: Session) -> Rules:
     raw = (
         await db.execute(select(Project.autonomy).where(Project.id == session.project_id))
     ).scalar_one()
-    return Rules.model_validate(raw or {})
+    return Rules.saved(raw)
 
 
 def independent_read(root: Path, call: ToolCall, changes: set[Path]) -> bool:
@@ -422,13 +420,13 @@ def limit_context(context: ToolContext, call: ToolCall) -> ToolContext:
     sandbox = context.sandbox
     if sandbox is None:
         raise ToolError("Нет настроек изоляции проекта")
-    # No command may change the project itself: deletions go through the file tools.
+    # The Git runner grants narrow additional rights only after validating the command.
     return replace(
         context,
         sandbox=replace(
             sandbox,
             mode="required",
-            allow_network=False,
+            allow_network=policy.get("rule") == "push" and sandbox.allow_network,
             extra_read_paths=(),
             project_access="read",
         ),
