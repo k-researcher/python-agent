@@ -351,6 +351,7 @@ async def consult(
     compact: bool = False,
     inspect: bool = False,
     observations: list[Event] | None = None,
+    observations_omitted: int = 0,
 ) -> Event:
     """Make one call and return its event. The caller stores it or drops it."""
     if isinstance(step, str):
@@ -398,7 +399,9 @@ async def consult(
     materials = list(next((e["materials"] for e in reversed(room.events) if "materials" in e), []))
     data = json.loads(prompt[1]["content"])
     if observations:
-        data["findings"] = observations
+        # Copy the list: context trimming must not mutate the shared round cache.
+        data["findings"] = list(observations)
+        data["findings_omitted"] = observations_omitted
     if "@" in prompt[1]["content"] and step != "question":
         data["participants"] = room.profiles
         data["your_role"] = role
@@ -412,8 +415,18 @@ async def consult(
             " Если данных для текущего шага мало, до ответа можешь запросить поиск или "
             'чтение, вернув только {"inspect":"путь или имя класса","line":1}. '
             "Пути относительные, префикс @1/ для первой дополнительной папки. "
-            "Смотри project и findings. Не повторяй запрос. Когда данных достаточно, "
+            "Поиск возвращает предварительные фрагменты. Читай точный путь с line=1, "
+            "затем используй next_line, пока он не null. Поля start_line, end_line, "
+            "total_lines и truncated_line показывают покрытие. "
+            "Смотри project и общие findings; findings_omitted означает, что часть "
+            "ранее найденного не поместилась в контекст. Не утверждай полноту чтения. "
+            "Не повторяй запрос. Когда данных достаточно, "
             "дай ответ в основном формате этого шага."
+        )
+    elif scope.get("roots"):
+        prompt[0]["content"] += (
+            " Лимит дополнительных чтений на этом шаге исчерпан. "
+            "Дай ответ в основном формате, явно укажи недостающие материалы и ограничения."
         )
     if scope.get("roots") or "<attachment " in prompt[1]["content"]:
         prompt[0]["content"] += (
@@ -456,12 +469,17 @@ async def consult(
                 break
             if compact_history(data):
                 continue
-            if len(materials) > 1:
+            if len(materials) > 1 or materials and observations:
                 materials.pop()
             elif len(data.get("findings", [])) > 1:
                 data["findings"] = data["findings"][1:]
-            elif materials and observations:
-                materials.pop()
+                data["findings_omitted"] += 1
+            elif data.get("findings") and len(data["findings"][0]["results"]) > 1:
+                # Keep the best-ranked result of the latest search. Never truncate
+                # its JSON or mutate the cached evidence shared by other members.
+                latest = data["findings"][0]
+                data["findings"] = [latest | {"results": latest["results"][:-1]}]
+                data["findings_omitted"] += 1
             else:
                 break
     available = model.context_window - estimate_wire(request)
@@ -579,12 +597,17 @@ async def consult(
         "completion_tokens": answer.completion_tokens,
         "responds_to": inputs,
     }
-    if inspect and "inspect" in answer.content:
+    if step != "question" and scope.get("roots") and "inspect" in answer.content:
         try:
             query = Inspection.model_validate(decode_object(answer.content))
         except (ValueError, RecursionError):
             pass
         else:
+            if not inspect:
+                raise failed(
+                    "inspection_unavailable",
+                    "недостаточно данных для ответа: дальнейшее чтение недоступно.",
+                )
             event.update(
                 kind="inspection",
                 text=sanitize(query.inspect, participants),
