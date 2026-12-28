@@ -5,6 +5,7 @@ import {
   Send, ShieldCheck, Square,
 } from "lucide-vue-next";
 import { plural } from "../components/chat/reasoning";
+import MarkdownView from "../components/chat/MarkdownView.vue";
 import TeamInput from "../components/TeamInput.vue";
 import TeamLineup from "../components/TeamLineup.vue";
 import {
@@ -475,7 +476,7 @@ async function askParticipant() {
           <article v-if="finalAnswer" class="answer">
             <h2 v-if="room.status === 'completed'"><CheckCheck :size="19" /> Итог после проверки</h2>
             <h2 v-else>Итог без проверки</h2>
-            <p>{{ answerText }}</p>
+            <MarkdownView class="team-markdown" :source="answerText" />
             <template v-for="patch in patches" :key="patch.index">
               <p v-if="patch.error" role="alert">{{ patch.error }}</p>
               <details v-else :open="!patch.result">
@@ -489,7 +490,8 @@ async function askParticipant() {
           </article>
           <article v-else-if="room.status === 'blocked'" class="blocked">
             <h2>Итог не подтверждён</h2>
-            <p>{{ room.events.at(-1)?.text }}</p>
+            <MarkdownView v-if="room.events.at(-1)?.role !== 'system'" class="team-markdown" :source="room.events.at(-1)?.text" />
+            <p v-else>{{ room.events.at(-1)?.text }}</p>
             <button class="ui-btn ui-btn--outlined" @click="clarify">
               Уточнить задачу
             </button>
@@ -511,7 +513,8 @@ async function askParticipant() {
                   </small>
                   <small v-else-if="item.entry.role === 'user'">Вы</small>
                 </div>
-                <p>{{ item.entry.text }}</p>
+                <MarkdownView v-if="item.entry.role !== 'system'" class="team-markdown" :source="item.entry.text" />
+                <p v-else>{{ item.entry.text }}</p>
                 <small v-if="item.entry.sources">{{ item.entry.sources.join(" · ") || "Совпадений нет" }}</small>
               </article>
             </template>
@@ -675,8 +678,9 @@ details .members { margin-top: 10px; }
 .blocked h2 { color: var(--warning); }
 .answer h2 { color: var(--accent); }
 .feed article { border-left: 3px solid var(--role-color); }
-.feed article p, .answer p { white-space: pre-wrap; }
-.feed article p { margin-top: 6px; }
+.feed article > p, .answer > p, .blocked > p { white-space: pre-wrap; }
+.feed article > p, .feed article > .team-markdown { margin-top: 6px; }
+.team-markdown { min-width: 0; max-width: 100%; overflow-x: auto; }
 .entry strong { color: var(--role-color); }
 .entry small { margin-left: auto; }
 .entry span { font-size: 13px; color: var(--text-muted); }

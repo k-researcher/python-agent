@@ -25,7 +25,7 @@ from agent.model_registry import effective_registry
 from agent.models import AuthSession, Project, TeamRoom, User, utcnow
 from agent.team_changes import apply_change, prepare
 from agent.team_dialogue import EXCHANGE, Turn, dialogue, next_turn
-from agent.team_materials import Selection, evidence
+from agent.team_materials import MAX_FILE_PAGE, Selection, evidence
 from agent.team_protocol import (
     MAX_QUESTIONS,
     MAX_ROUNDS,
@@ -46,6 +46,10 @@ logger = logging.getLogger(__name__)
 
 # A room without a run in progress can be continued or asked.
 SETTLED = {"completed", "discussed", "unverified", "blocked", "stopped", "interrupted", "error"}
+# Redacted excerpts live only in the active round, not in API events or logs.
+MAX_ROUND_FINDINGS = 32
+MAX_ROUND_EVIDENCE_CHARS = 160_000
+MAX_TURN_INSPECTIONS = 16
 
 
 @dataclass
@@ -641,13 +645,51 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
     if not switched.issubset(reserve_models):
         raise TeamError("Настройки резерва изменились.")
 
+    # All participants of this consented round can reuse the same source evidence.
+    # Do not carry live excerpts across rounds (the project or recipients may change).
+    observations: list[Event] = []
+    omitted = 0
+    # Use a page size that also fits the least-capacious participant or approved reserve.
+    min_context = min(m.context_window for m in [*pinned.values(), *reserve_models.values()])
+    page_chars = min(MAX_FILE_PAGE, max(1024, min_context * 2 - 2048))
+    initial: list[Event] = next(
+        (e["materials"] for e in reversed(start.events) if "materials" in e), []
+    )
+    versions = {
+        item["path"]: item["source_version"] for item in initial if item.get("source_version")
+    }
+
+    def remember(query: Selection, snippets: list[dict[str, object]]) -> None:
+        nonlocal omitted
+        # Refresh the requested result at the end so it survives prompt compaction.
+        key = query.model_dump()
+        # A multi-page read must not silently combine versions of a changing file.
+        for item in snippets:
+            path, version = item["path"], item.get("source_version")
+            if version and path in versions and versions[path] != version:
+                raise Stalled(f"Файл {path} изменился при чтении. Начните новый раунд.")
+            if version:
+                versions[path] = version
+        observations[:] = [item for item in observations if item["query"] != key]
+        observations.append({"query": key, "results": snippets})
+        while len(observations) > MAX_ROUND_FINDINGS or (
+            len(observations) > 1
+            and sum(len(json.dumps(item, ensure_ascii=False)) for item in observations)
+            > MAX_ROUND_EVIDENCE_CHARS
+        ):
+            observations.pop(0)
+            omitted += 1
+
     async def turn(step: Step | Turn, snapshot: TeamRoom) -> Event:
         nonlocal used
         role = step_role(snapshot, step)
         attempt = 0
         guidance = ""
         compact = False
-        observations: list[Event] = []
+        requested: dict[tuple[str, int], list[dict[str, object]]] = {}
+        seen_results: set[str] = set()
+        reading_closed = False
+        blocked_reason = ""
         roots = (snapshot.events or [{}])[0].get("roots", [])
         remaining = (
             reserve(start)
@@ -694,15 +736,16 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
                     guidance=guidance,
                     compact=compact,
                     extended=bool(attempt),
-                    inspect=bool(roots) and used + remaining < limit,
-                    observations=observations[-4:],
+                    inspect=(
+                        bool(roots)
+                        and not reading_closed
+                        and len(requested) < MAX_TURN_INSPECTIONS
+                        and used + remaining < limit
+                    ),
+                    observations=list(observations),
+                    observations_omitted=omitted,
                 )
-                duplicate = event["kind"] == "inspection" and any(
-                    item["query"]["search"] == event["text"]
-                    and item["query"]["line"] == event["line"]
-                    for item in observations
-                )
-                if duplicate or stalled(snapshot, event):
+                if stalled(snapshot, event):
                     raise CallError(
                         f"{title(snapshot, role)} · {model.id} — повтор без новых данных.",
                         {
@@ -723,20 +766,93 @@ async def _rounds(start: TeamRoom, pinned: dict[str, ResolvedModel]) -> None:
                         event["patches"] = patches
                 if event["kind"] != "inspection":
                     return event
-                query = Selection(search=event["text"], line=event["line"])
-                try:
-                    snippets = await asyncio.to_thread(evidence, roots, query, all_models)
-                except (ValueError, RuntimeError, OSError):
-                    raise TeamError("Папка недоступна. Проверьте подключённые каталоги.") from None
-                observations.append({"query": query.model_dump(), "results": snippets})
+                query = Selection(search=event["text"], line=event["line"], page_chars=page_chars)
+                # If the model repeats an exact read, advance to the next unread
+                # page instead of searching the same file again.
+                key = (query.search, query.line)
+                original_line = query.line
+                while key in requested:
+                    previous = next(
+                        (
+                            item
+                            for item in requested[key]
+                            if item.get("path") == query.search and item.get("exact")
+                        ),
+                        None,
+                    )
+                    next_line = previous.get("next_line") if previous else None
+                    if not isinstance(next_line, int) or next_line <= query.line:
+                        break
+                    query = query.model_copy(update={"line": next_line})
+                    key = (query.search, query.line)
+                if key in requested:
+                    snippets = requested[key]
+                    reading_closed = True
+                    blocked_reason = (
+                        f"Запрос {query.search}, строка {query.line}, уже выполнен. "
+                        "Новых материалов нет."
+                    )
+                    guidance = (
+                        "Последний запрос уже выполнен. Заверши текущий шаг, назови "
+                        "конкретное ограничение и не выдавай непроверенные выводы за факты."
+                    )
+                else:
+                    cached = next(
+                        (item for item in observations if item["query"] == query.model_dump()),
+                        None,
+                    )
+                    try:
+                        snippets = (
+                            cached["results"]
+                            if cached is not None
+                            else await asyncio.to_thread(evidence, roots, query, all_models)
+                        )
+                    except (ValueError, RuntimeError, OSError):
+                        raise TeamError(
+                            "Папка недоступна. Проверьте подключённые каталоги."
+                        ) from None
+                    requested[key] = snippets
+                    results = {
+                        json.dumps(item, ensure_ascii=False, sort_keys=True) for item in snippets
+                    }
+                    if not results or results <= seen_results:
+                        # One final answer is allowed, but do not spend more calls
+                        # asking the same thing or mislabel missing data as a dispute.
+                        reading_closed = True
+                        blocked_reason = (
+                            f"Запрос {query.search}, строка {query.line}, не дал новых материалов."
+                        )
+                        guidance = (
+                            "Последний запрос не дал новых материалов. Заверши шаг "
+                            "и явно укажи, каких исходников не хватает."
+                        )
+                    else:
+                        seen_results.update(results)
+                        guidance = (
+                            f"Повтор чтения заменён продолжением со строки {query.line}."
+                            if query.line != original_line
+                            else ""
+                        )
+                    remember(query, snippets)
+                event["line"] = query.line
                 event["sources"] = [item["path"] for item in snippets]
+                event["inspection_status"] = "no_new_data" if reading_closed else "read"
                 await append(start.id, start.owner, event)
                 attempt = 0
-                guidance = ""
                 continue
             except CallError as error:
                 info = error.info
                 code = info["error_kind"]
+                if code == "inspection_unavailable":
+                    await append(
+                        start.id,
+                        start.owner,
+                        {"role": "system", "kind": "attempt", **info, "text": str(error)},
+                    )
+                    raise Stalled(
+                        blocked_reason
+                        or "Не хватает материалов, лимит чтения на этом шаге исчерпан."
+                    ) from None
                 stuck = code == "repetition"
                 budget = used + remaining < limit
                 eligible = error.transient and budget and free_of_charge(model)

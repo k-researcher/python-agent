@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -84,6 +85,8 @@ PROTECTED = {
 MAX_PATHS = 25000
 MAX_READ = 256
 MAX_EXCERPT = 3200
+MAX_FILE_PAGE = 12000
+MAX_FILE_LINES = 200
 
 
 class Selection(BaseModel):
@@ -91,12 +94,20 @@ class Selection(BaseModel):
     goal: str = Field(default="", max_length=4000)
     search: str = Field(default="", max_length=512)
     line: int = Field(default=1, ge=1, le=10000000)
+    page_chars: int = Field(default=MAX_FILE_PAGE, ge=1024, le=MAX_FILE_PAGE)
 
 
 class Excerpt(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=512)
-    text: str = Field(min_length=1, max_length=MAX_EXCERPT)
+    text: str = Field(min_length=1, max_length=MAX_FILE_PAGE)
+    start_line: int
+    end_line: int
+    total_lines: int
+    next_line: int | None
+    exact: bool
+    source_version: str
+    truncated_line: bool = False
 
 
 def _allowed(path: Path) -> bool:
@@ -137,21 +148,46 @@ def masked(text: str, models: list[ResolvedModel]) -> str:
     return redact(redact_project_text(text), keys)
 
 
-def _excerpt(content: str, terms: set[str], line: int = 1) -> str:
+def _excerpt(
+    path: str, content: str, terms: set[str], line: int, *, exact: bool, page_chars: int
+) -> Excerpt | None:
     lines = content.splitlines()
-    # Anchor on a useful hit and keep real line numbers for code review.
+    # Search results are previews; an exact path always honours the requested line.
     anchor = max(
         range(len(lines)),
         key=lambda i: len(terms.intersection(tokenize(lines[i][:500]))),
         default=0,
     )
-    start = max(0, anchor - 6) if len(content) > MAX_EXCERPT else 0
-    if line > 1:
-        start = line - 1
-    block = "\n".join(
-        f"{n}: {line}" for n, line in enumerate(lines[start : start + 100], start + 1)
+    start = line - 1 if exact else max(0, anchor - 6) if len(content) > MAX_EXCERPT else 0
+    if not lines or start >= len(lines):
+        return None
+    cap = page_chars if exact else min(page_chars, MAX_EXCERPT)
+    limit = MAX_FILE_LINES if exact else 100
+    block: list[str] = []
+    size = 0
+    truncated_line = False
+    for n, value in enumerate(lines[start : start + limit], start + 1):
+        row = f"{n}: {value}"
+        if size + len(row) + bool(block) > cap:
+            if block:
+                break
+            # A very long individual line cannot be fully represented in this page.
+            row = row[:cap]
+            truncated_line = True
+        block.append(row)
+        size += len(row) + (len(block) > 1)
+    end = start + len(block)
+    return Excerpt(
+        path=path,
+        text="\n".join(block),
+        start_line=start + 1,
+        end_line=end,
+        total_lines=len(lines),
+        next_line=end + 1 if end < len(lines) else None,
+        exact=exact,
+        source_version=hashlib.sha256(content.encode()).hexdigest(),
+        truncated_line=truncated_line,
     )
-    return block[:MAX_EXCERPT]
 
 
 def collect(root: Path, selection: Selection, models: list[ResolvedModel]) -> list[Excerpt]:
@@ -168,7 +204,7 @@ def collect(root: Path, selection: Selection, models: list[ResolvedModel]) -> li
         and not any((root / part).is_symlink() for part in (*reversed(target.parents), target))
         and (root / target).is_file()
     )
-    paths = [selection.search] if exact else _paths(root)
+    paths = [target.as_posix()] if exact else _paths(root)
     terms = {word for word in tokenize(selection.search or selection.goal) if len(word) > 2}
     index = Bm25Index()
     preferred: list[str] = []
@@ -219,14 +255,22 @@ def collect(root: Path, selection: Selection, models: list[ResolvedModel]) -> li
             continue
         if (
             selection.search
+            and not exact
             and path not in preferred
             and path not in ranked
             and path not in priority
         ):
             continue
-        snippet = _excerpt(masked(sources[path], models), terms, selection.line if exact else 1)
-        if snippet.strip():
-            result.append(Excerpt(path=path, text=snippet))
+        snippet = _excerpt(
+            path,
+            masked(sources[path], models),
+            terms,
+            selection.line,
+            exact=bool(exact),
+            page_chars=selection.page_chars,
+        )
+        if snippet is not None:
+            result.append(snippet)
         if len(result) >= 18:
             break
     return result
@@ -252,9 +296,9 @@ def directory(value: str) -> Path:
 
 def evidence(
     roots: list[str], selection: Selection, models: list[ResolvedModel]
-) -> list[dict[str, str]]:
+) -> list[dict[str, object]]:
     """Give roots stable aliases. Do not put absolute host paths in a prompt."""
-    result: list[dict[str, str]] = []
+    result: list[dict[str, object]] = []
     for i, path in enumerate(roots):
         if not path:
             continue
@@ -265,5 +309,9 @@ def evidence(
         local = selection.model_copy(update={"search": query.removeprefix(alias)})
         chunks = collect(Path(path), local, models)
         count = 4 if selection.search else (6 if not i else 2)
-        result.extend({"path": alias + item.path, "text": item.text} for item in chunks[:count])
+        if chunks and chunks[0].exact:
+            exact_page = chunks[0].model_dump() | {"path": alias + chunks[0].path}
+            if not i or query.startswith(alias) and alias:
+                return [exact_page]
+        result.extend(item.model_dump() | {"path": alias + item.path} for item in chunks[:count])
     return result

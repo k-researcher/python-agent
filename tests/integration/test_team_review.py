@@ -352,3 +352,178 @@ def test_continue_refreshes_project(group, tmp_path):  # noqa: F811
         assert all(
             "updated_value" in user and "original_value" not in user for _, _, user in group[4:]
         )
+
+
+def test_exact_pages_cover_large_file(tmp_path):
+    from agent.team_materials import Selection, collect
+
+    path = tmp_path / "StatementAnalysis.php"
+    rows = [f"// marker {n:03d} " + "x" * 65 for n in range(1, 435)]
+    path.write_text("\n".join(rows))
+    line = 1
+    numbered = []
+    while line is not None:
+        (page,) = collect(tmp_path.resolve(), Selection(search=path.name, line=line), [])
+        assert page.start_line == line and page.total_lines == 434
+        assert page.exact and not page.truncated_line
+        numbered.extend(page.text.splitlines())
+        line = page.next_line
+    assert numbered == [f"{n}: {row}" for n, row in enumerate(rows, 1)]
+    assert not collect(tmp_path.resolve(), Selection(search=path.name, line=435), [])
+    (constrained,) = collect(tmp_path.resolve(), Selection(search=path.name, page_chars=2048), [])
+    assert constrained.start_line == 1 and len(constrained.text) <= 2048
+    assert constrained.next_line == constrained.end_line + 1
+
+
+@pytest.mark.parametrize("dialogue", [False, True])
+def test_shared_pages_and_repeat_progress(group, tmp_path, monkeypatch, dialogue):  # noqa: F811
+    monkeypatch.setattr(settings, "team_free_models", {"https://test.invalid/v1": ["*"]})
+    path = tmp_path / "StatementAnalysis.php"
+    path.write_text("\n".join(f"// marker {n:03d} " + "x" * 65 for n in range(1, 435)))
+    old = LLMClient.send
+    reads = 0
+    shared = []
+
+    async def send(client, request):
+        nonlocal reads
+        system, user = [m["content"] for m in request.payload["messages"]]
+        data = json.loads(user)
+        findings = data.get("findings", [])
+        if client.model.model == "a" and "verdict" not in system and reads < 4:
+            reads += 1
+            # Real failing pattern: same exact path and line over and over.
+            return LLMResponse('{"inspect":"StatementAnalysis.php","line":1}', [], "stop", 1, 1)
+        if client.model.model == "b" or "verdict" in system:
+            shared.append(findings)
+        return await old(client, request)
+
+    monkeypatch.setattr(LLMClient, "send", send)
+    with authed_client() as c:
+        url, body = setup(c, tmp_path)
+        if dialogue:
+            lineup = dict(members=members(2), writer="m2", reviewer="m1")
+            body = start_body(body, lineup)
+        body.update(project_context=True)
+        opened = c.post(url, json=body)
+        assert opened.is_success, opened.text
+        result = finish(c, url + "/" + opened.json()["id"])
+        assert result["status"] == "completed", result
+        pages = [e for e in result["events"] if e["kind"] == "inspection"]
+        assert len(pages) == 4
+        assert pages[0]["line"] == 1 and pages[1]["line"] > 1
+        assert pages[2]["line"] > pages[1]["line"]
+        assert any("marker 434" in str(f) for f in shared)
+        assert "marker 434" not in str(result)
+        assert not any(e.get("error_kind") == "repetition" for e in result["events"])
+
+
+def test_missing_material_not_a_dispute(group, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(settings, "team_free_models", {"https://test.invalid/v1": ["*"]})
+    old = LLMClient.send
+    reads = []
+
+    async def send(client, request):
+        if client.model.model == "a":
+            reads.append(request)
+            return LLMResponse('{"inspect":"absent.php","line":1}', [], "stop", 1, 1)
+        return await old(client, request)
+
+    monkeypatch.setattr(LLMClient, "send", send)
+    with authed_client() as c:
+        url, body = setup(c, tmp_path)
+        body.update(project_context=True)
+        result = finish(c, url + "/" + c.post(url, json=body).json()["id"])
+        assert result["status"] == "blocked", result
+        assert len(reads) == 2
+        assert "absent.php" in result["events"][-1]["text"]
+        assert not any(e.get("error_kind") == "repetition" for e in result["events"])
+
+
+def test_mixed_team_read_does_not_raise_paid_budget(group, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(settings, "team_free_models", {"https://test.invalid/v1": ["a"]})
+    (tmp_path / "sample.py").write_text("def value(): return 42\n")
+    old = LLMClient.send
+    calls = []
+    read = False
+
+    async def send(client, request):
+        nonlocal read
+        calls.append(client.model.model)
+        if client.model.model == "a" and not read:
+            read = True
+            return LLMResponse('{"inspect":"sample.py","line":1}', [], "stop", 1, 1)
+        return await old(client, request)
+
+    monkeypatch.setattr(LLMClient, "send", send)
+    with authed_client() as c:
+        url, body = setup(c, tmp_path)
+        body.update(project_context=True)
+        result = finish(c, url + "/" + c.post(url, json=body).json()["id"])
+        assert result["status"] == "completed", result
+        assert len(calls) == 5 and calls.count("a") == 2
+        assert calls.count("b") == 1 and calls.count("c") == 2
+
+
+def test_changed_source_does_not_mix_pages(group, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(settings, "team_free_models", {"https://test.invalid/v1": ["*"]})
+    path = tmp_path / "sample.py"
+    path.write_text("before\n" * 434)
+    old = LLMClient.send
+    read = False
+
+    async def send(client, request):
+        nonlocal read
+        if client.model.model == "a":
+            if not read:
+                read = True
+                return LLMResponse('{"inspect":"sample.py","line":1}', [], "stop", 1, 1)
+            path.write_text("after\n" * 434)
+            return LLMResponse('{"inspect":"sample.py","line":201}', [], "stop", 1, 1)
+        return await old(client, request)
+
+    monkeypatch.setattr(LLMClient, "send", send)
+    with authed_client() as c:
+        url, body = setup(c, tmp_path)
+        body.update(project_context=True)
+        result = finish(c, url + "/" + c.post(url, json=body).json()["id"])
+        assert result["status"] == "blocked", result
+        assert "изменился при чтении" in result["events"][-1]["text"]
+
+
+def test_small_context_exact_read_is_bounded(group, tmp_path, monkeypatch):  # noqa: F811
+    from agent.wire import estimate_wire
+
+    monkeypatch.setattr(settings, "context_window", 4096)
+    monkeypatch.setattr(settings, "context_reserved_tokens", 1024)
+    monkeypatch.setattr(
+        settings,
+        "llm_profiles",
+        {
+            key: profile.model_copy(update={"max_tokens": 1024})
+            for key, profile in settings.llm_profiles.items()
+        },
+    )
+    monkeypatch.setattr(settings, "team_free_models", {"https://test.invalid/v1": ["*"]})
+    (tmp_path / "sample.py").write_text("hello " + "x" * 75 + "\n" + ("x" * 80 + "\n") * 433)
+    old = LLMClient.send
+    read = False
+    pages = []
+
+    async def send(client, request):
+        nonlocal read
+        assert estimate_wire(request) + request.payload["max_tokens"] <= 4096
+        data = json.loads(request.payload["messages"][1]["content"])
+        if client.model.model == "a" and not read:
+            read = True
+            return LLMResponse('{"inspect":"sample.py","line":1}', [], "stop", 1, 1)
+        pages.extend(item for finding in data.get("findings", []) for item in finding["results"])
+        return await old(client, request)
+
+    monkeypatch.setattr(LLMClient, "send", send)
+    with authed_client() as c:
+        url, body = setup(c, tmp_path)
+        body.update(project_context=True)
+        result = finish(c, url + "/" + c.post(url, json=body).json()["id"])
+        assert result["status"] == "completed", result
+        assert pages and all(len(item["text"]) <= 6144 for item in pages)
+        assert all(item["next_line"] for item in pages)
