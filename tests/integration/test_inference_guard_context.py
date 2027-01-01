@@ -57,6 +57,7 @@ async def test_prepare_is_inside_the_only_deadline(tmp_path, monkeypatch):
     [
         "llm_inference_timeout",
         "llm_semantic_idle",
+        "llm_reasoning_timeout",
         "llm_empty_response",
         "llm_repetition",
         "llm_invalid_response",
@@ -92,6 +93,7 @@ async def test_guards_never_fallback(tmp_path, monkeypatch, kind):
     [
         "llm_inference_timeout",
         "llm_semantic_idle",
+        "llm_reasoning_timeout",
         "llm_empty_response",
         "llm_repetition",
         "llm_invalid_response",
@@ -873,7 +875,14 @@ async def test_all_output_recoveries_keep_the_original_deadline(tmp_path, monkey
 
 @pytest.mark.parametrize(
     "kind",
-    ["inference_timeout", "semantic_idle", "empty_response", "repetition", "invalid_response"],
+    [
+        "inference_timeout",
+        "semantic_idle",
+        "reasoning_timeout",
+        "empty_response",
+        "repetition",
+        "invalid_response",
+    ],
 )
 async def test_runtime_guard_has_no_completed_audit_message_or_tool(tmp_path, monkeypatch, kind):
     async with asyncio.timeout(5):
@@ -940,3 +949,67 @@ async def test_runtime_guard_has_no_completed_audit_message_or_tool(tmp_path, mo
                     )
                 )
             )
+
+
+async def test_reasoning_only_stream_closes_run_once(tmp_path, monkeypatch):
+    import httpx
+    from sqlalchemy import select
+
+    from agent import runtime
+    from agent.config import Settings
+    from agent.database import session_factory
+    from agent.inference_guard import GuardContext
+    from agent.models import Message, Session, SessionRunOutcome, ToolCall
+    from tests.integration.test_context_inference import _audit_rows, _make_client
+    from tests.unit.test_llm_send import _sse
+
+    model = replace(_model("primary", max_retries=2), reasoning_timeout_seconds=20)
+    registry = _registry(model, (_model("secondary"),))
+    (tmp_path / "thinking").mkdir()
+    sid = await _create_session(tmp_path, "thinking", profile=model.id)
+    await _add_messages(sid, _simple_history())
+    clock, reading, closed = Clock(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            calls.append(1)
+            yield _sse({"choices": [{"delta": {"reasoning_content": "partial"}}]})
+            reading.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.set()
+
+    async def models(db):
+        return registry
+
+    client = _make_client(lambda _: httpx.Response(200, stream=Stream()), model)
+    worker = runtime.AgentSupervisor(Settings())
+    monkeypatch.setattr(worker, "_models", models)
+    monkeypatch.setattr(worker, "_llm_for", lambda models, candidate: client)
+    monkeypatch.setattr(runtime, "GuardContext", lambda m, **kw: GuardContext(m, clock=clock, **kw))
+    async with asyncio.timeout(6):
+        task = asyncio.create_task(worker.run_job(sid))
+        try:
+            await reading.wait()
+            clock.advance(20)
+            await task
+            await closed.wait()
+            while (audits := await _audit_rows(sid))[0].status == "started":
+                await asyncio.sleep(0)
+            assert len(audits) == 1 and audits[0].error_kind == "llm_reasoning_timeout"
+            async with session_factory() as db:
+                row = await db.get(Session, sid)
+                outcome = await db.get(SessionRunOutcome, (sid, row.run_generation))
+                assert row.status == "error" and row.owner_token is None
+                assert outcome.reason == "llm_reasoning_timeout"
+                assert not await db.scalar(select(ToolCall).where(ToolCall.session_id == sid))
+                messages = list(await db.scalars(select(Message).where(Message.session_id == sid)))
+                assert sorted(m.role for m in messages) == ["system", "user"]
+            await worker.run_job(sid, row.run_generation)
+            assert calls == [1] and not worker._admission._active
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await client.aclose()

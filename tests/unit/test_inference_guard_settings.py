@@ -24,6 +24,8 @@ async def test_defaults_override_and_off(tmp_path: Path):
         model = spec()
         assert model.inference_timeout_seconds == 600
         assert model.semantic_idle_timeout_seconds == 120
+        assert model.reasoning_timeout_seconds == 300
+        assert spec(reasoning_timeout_seconds=None).reasoning_timeout_seconds is None
         assert model.repetition_threshold_chars == 65536
         assert (
             spec(
@@ -75,6 +77,7 @@ models:
     max_tokens: 1024
     inference_timeout_seconds: 300
     semantic_idle_timeout_seconds: 30
+    reasoning_timeout_seconds: 90
     repetition_threshold_chars: null
 routing:
   default: main
@@ -82,4 +85,11 @@ routing:
         model = load_models(path, {}, None).get("main")
         assert model.inference_timeout_seconds == 300
         assert model.semantic_idle_timeout_seconds == 30
+        assert model.reasoning_timeout_seconds == 90
         assert model.repetition_threshold_chars is None
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), "120", True])
+async def test_invalid_reasoning_timeout(value):
+    with pytest.raises(ValidationError):
+        spec(reasoning_timeout_seconds=value)

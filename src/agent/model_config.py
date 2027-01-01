@@ -233,6 +233,9 @@ class ModelSpec(_Spec):
     semantic_idle_timeout_seconds: float = Field(
         default=120, gt=0, allow_inf_nan=False, strict=True
     )
+    reasoning_timeout_seconds: float | None = Field(
+        default=300, gt=0, allow_inf_nan=False, strict=True
+    )
     repetition_threshold_chars: int | None = Field(default=65536, gt=0, strict=True)
 
     @field_validator("inference_timeout_seconds", "semantic_idle_timeout_seconds", mode="before")
@@ -399,6 +402,7 @@ class ResolvedModel:
     inference_timeout_seconds: float = 600
     semantic_idle_timeout_seconds: float = 120
     repetition_threshold_chars: int | None = 65536
+    reasoning_timeout_seconds: float | None = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -590,6 +594,7 @@ def resolve_model(
         pricing=model.pricing,
         inference_timeout_seconds=model.inference_timeout_seconds,
         semantic_idle_timeout_seconds=model.semantic_idle_timeout_seconds,
+        reasoning_timeout_seconds=model.reasoning_timeout_seconds,
         repetition_threshold_chars=model.repetition_threshold_chars,
         auth=provider.auth,
         auth_secret=secret if provider.auth is not None else "",
