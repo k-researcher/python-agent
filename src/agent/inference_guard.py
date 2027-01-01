@@ -78,12 +78,19 @@ def guard_error(kind: LLMErrorKind, message: str | None = None) -> Exception:
     explanations = {
         LLMErrorKind.inference_timeout: "Истекло время ожидания ответа. Можно продолжить вручную",
         LLMErrorKind.semantic_idle: "Ответ остановлен: нет новых данных. Можно продолжить вручную",
+        LLMErrorKind.reasoning_timeout: (
+            "Истекло время рассуждения без ответа или вызова инструмента. Можно продолжить вручную"
+        ),
         LLMErrorKind.repetition: "Обнаружен повтор; ответ остановлен. Можно продолжить вручную",
         LLMErrorKind.empty_response: "Получен пустой ответ",
         LLMErrorKind.invalid_response: "Получен некорректный ответ",
     }
     text = message or explanations.get(kind, kind.value)
-    return LLMError(text, info=ProviderErrorInfo(kind, None, kind.value, text, False))
+    return LLMError(
+        text,
+        info=ProviderErrorInfo(kind, None, kind.value, text, False),
+        started=kind == LLMErrorKind.reasoning_timeout,
+    )
 
 
 def terminal_reason(reason: BaseException | None) -> str:
@@ -226,13 +233,15 @@ class GuardContext:
                 change.cancel()
 
     async def idle(
-        self, operation: Coroutine[Any, Any, T], seconds: float, progress: Callable[[], float]
+        self,
+        operation: Coroutine[Any, Any, T],
+        boundary: Callable[[], tuple[float, LLMErrorKind]],
     ) -> T:
         worker = retain(asyncio.create_task(operation))
         timer: asyncio.Future[None] | None = None
         try:
             while True:
-                deadline = progress() + seconds
+                deadline, _ = boundary()
                 timer = retain(asyncio.create_task(self.clock.until(deadline)))
                 self.progressed.clear()
                 changed = retain(asyncio.create_task(self.progressed.wait()))
@@ -241,8 +250,10 @@ class GuardContext:
                     done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     changed.cancel()
-                if self.clock.now() >= progress() + seconds:
-                    error = guard_error(LLMErrorKind.semantic_idle)
+                deadline, kind = boundary()
+                # The outer guard owns ties, including the session budget.
+                if self.clock.now() >= deadline and deadline < self.effective_deadline:
+                    error = guard_error(kind)
                     self.close(error)
                     raise error
                 if worker in done:

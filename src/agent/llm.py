@@ -6,7 +6,7 @@ import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -36,6 +36,9 @@ from agent.redaction import redact
 from agent.repetition import RepetitionDetector
 from agent.response_validation import calls_validated, envelope, finish, usable, validate_functions
 from agent.wire import WireRequest, body_sha256, build_wire_request
+
+if TYPE_CHECKING:
+    from agent.sse import StreamEvent
 
 __all__ = ["LLMClient", "LLMError", "LLMResponse", "LLMTransientError", "redact"]
 
@@ -550,13 +553,12 @@ class LLMClient:
     ) -> LLMResponse:
         guard = CURRENT_GUARD.get()
         assert guard is not None
-        progress = _SemanticProgress(guard)
+        progress = _SemanticProgress(guard, self.model)
         return await guard.idle(
             self._stream_work(
                 state, request, sha256, on_delta, on_attempt, offset, refresh, progress
             ),
-            self.model.semantic_idle_timeout_seconds,
-            lambda: progress.at,
+            progress.boundary,
         )
 
     async def _stream_work(
@@ -670,7 +672,6 @@ class LLMClient:
                             await asyncio.sleep(0)
                             if self.model.dialect == "functions":
                                 validate_functions(raw, stream=True)
-                            progress.observe(raw)
                             payload = (
                                 from_functions_stream_delta(raw)
                                 if self.model.dialect == "functions"
@@ -678,6 +679,7 @@ class LLMClient:
                             )
                             await asyncio.sleep(0)
                             events = accumulator.add_payload(payload)
+                            progress.observe(raw, events)
                         else:
                             events = accumulator.add(data)
                         await asyncio.sleep(0)
@@ -959,27 +961,37 @@ def stream_error_info(error: Any) -> ProviderErrorInfo:
 
 
 class _SemanticProgress:
-    def __init__(self, guard: GuardContext) -> None:
+    def __init__(self, guard: GuardContext, model: ResolvedModel) -> None:
         self.guard = guard
+        self.model = model
         self.at = guard.clock.now()
+        self.reasoning_until: float | None = None
         self.metadata: dict[tuple[int, str], str] = {}
+
+    def boundary(self) -> tuple[float, LLMErrorKind]:
+        idle = self.at + self.model.semantic_idle_timeout_seconds
+        if self.reasoning_until is not None and self.reasoning_until < idle:
+            return self.reasoning_until, LLMErrorKind.reasoning_timeout
+        return idle, LLMErrorKind.semantic_idle
 
     def reset(self) -> None:
         self.at = self.guard.clock.now()
+        self.reasoning_until = None
         self.metadata.clear()
         self.guard.progressed.set()
 
-    def observe(self, raw: Any) -> None:
+    def observe(self, raw: Any, events: list[StreamEvent]) -> None:
         if not isinstance(raw, dict) or raw.get("error"):
             return
         choice = envelope(raw, stream=True, functions=True)
         if choice is None:
             return
         delta = choice.get("delta", {})
-        changed = any(
+        text_changed = any(
             isinstance(delta.get(k), str) and delta[k].strip()
             for k in ("content", "reasoning", "reasoning_content")
         )
+        tool_changed = False
         calls = delta.get("tool_calls") or []
         if isinstance(delta.get("function_call"), dict):
             calls = [{"index": 0, "function": delta["function_call"]}]
@@ -989,10 +1001,18 @@ class _SemanticProgress:
             for key, value in (("id", call.get("id")), ("name", fn.get("name"))):
                 if isinstance(value, str) and value and self.metadata.get((index, key)) != value:
                     self.metadata[index, key] = value
-                    changed = True
+                    tool_changed = True
             args = fn.get("arguments")
             if isinstance(args, dict) or isinstance(args, str) and args:
-                changed = True
-        if changed:
+                tool_changed = True
+        if text_changed or tool_changed:
             self.at = self.guard.clock.now()
+            # Classify after splitting inline reasoning tags. Another thought
+            # keeps the transport alive without extending this phase.
+            kinds = {e.kind for e in events if e.text and e.text.strip()}
+            limit = self.model.reasoning_timeout_seconds
+            if tool_changed or "content" in kinds:
+                self.reasoning_until = None
+            elif "reasoning" in kinds and self.reasoning_until is None and limit is not None:
+                self.reasoning_until = self.at + limit
             self.guard.progressed.set()

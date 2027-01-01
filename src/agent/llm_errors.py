@@ -25,6 +25,7 @@ class LLMErrorKind(StrEnum):
     unknown = "unknown"
     inference_timeout = "llm_inference_timeout"
     semantic_idle = "llm_semantic_idle"
+    reasoning_timeout = "llm_reasoning_timeout"
     empty_response = "llm_empty_response"
     repetition = "llm_repetition"
     invalid_response = "llm_invalid_response"
@@ -168,6 +169,7 @@ TERMINAL_GUARDS = frozenset(
     {
         LLMErrorKind.inference_timeout,
         LLMErrorKind.semantic_idle,
+        LLMErrorKind.reasoning_timeout,
         LLMErrorKind.empty_response,
         LLMErrorKind.repetition,
         LLMErrorKind.invalid_response,

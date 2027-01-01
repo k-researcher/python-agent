@@ -822,3 +822,97 @@ async def test_observer_uses_current_boundary_when_worker_finishes_in_same_turn(
 
         with pytest.raises(LLMError if boundary == "narrowed_on_result" else BudgetExceeded):
             await guard.run(work())
+
+
+@pytest.mark.parametrize("case", ["reasoning", "tags", "answer", "tool", "cancel", "budget", "off"])
+async def test_continuous_reasoning_limit(case):
+    from agent.inference_guard import GuardContext
+    from agent.model_config import ReasoningSpec, ReasoningTagsSpec
+    from agent.session_budget_store import BudgetExceeded
+
+    clock = Clock()
+    model = replace(
+        _model(max_retries=2),
+        reasoning_timeout_seconds=None if case == "off" else 30,
+        reasoning=ReasoningSpec(tags=ReasoningTagsSpec(start="<think>", end="</think>")),
+    )
+    guard = GuardContext(model, clock=clock, session_deadline=35 if case == "budget" else None)
+    frames, processed = asyncio.Queue(), asyncio.Queue()
+    attempts = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            attempts.append(1)
+            while True:
+                yield await frames.get()
+                processed.put_nowait(True)
+
+    async def send(at, **delta):
+        clock.advance(at)
+        frames.put_nowait(_sse({"choices": [{"delta": delta}]}))
+        await processed.get()
+
+    async def publish(kind, text):
+        pass
+
+    client = _client(model, lambda _: httpx.Response(200, stream=Stream()))
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(
+            guard.run(client.send(_request(model, stream=True), on_delta=publish))
+        )
+        try:
+            while await clock.armed.get() != 120:
+                pass
+            if case == "tags":
+                await send(4, content="<thi")
+                await send(5, content="nk>first")
+                await send(29, content="second")
+            else:
+                await send(5, reasoning_content="first")
+                await send(29, reasoning="second")
+            if case in {"answer", "off", "tool"}:
+                if case == "answer":
+                    await send(31, content="begin ")
+                if case == "tool":
+                    await send(
+                        31,
+                        tool_calls=[
+                            {"index": 0, "type": "function", "id": "c", "function": {"name": "f"}}
+                        ],
+                    )
+                    await send(50, tool_calls=[{"index": 0, "function": {"arguments": "{}"}}])
+                else:
+                    await send(50, content="middle ")
+                    await send(130, content="end")
+                finish = "tool_calls" if case == "tool" else "stop"
+                frames.put_nowait(
+                    _sse({"choices": [{"delta": {}, "finish_reason": finish}]})
+                    + b"data: [DONE]\n\n"
+                )
+                result = await task
+                if case == "tool":
+                    assert result.tool_calls[0]["function"]["name"] == "f"
+                else:
+                    assert result.content.endswith("middle end")
+            else:
+                await send(34, content="  ")
+                if case == "cancel":
+                    task.cancel()
+                clock.advance(35)
+                if case == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert isinstance(guard.reason, asyncio.CancelledError)
+                elif case == "budget":
+                    with pytest.raises(BudgetExceeded, match="deadline_exceeded"):
+                        await task
+                else:
+                    with pytest.raises(LLMError) as caught:
+                        await task
+                    assert caught.value.kind.value == "llm_reasoning_timeout"
+                    assert caught.value.started and not caught.value.info.retryable
+            assert attempts == [1]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await client.aclose()
