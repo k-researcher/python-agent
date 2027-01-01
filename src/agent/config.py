@@ -151,6 +151,10 @@ class Settings(BaseSettings):
     # Only the server configuration can set it; the UI can only run it.
     speech_restart_commands: dict[str, str] = Field(default_factory=dict)
     max_parallel_sessions: int = Field(default=4, ge=1, le=32)
+    # Exact session profile IDs, not provider names. Unlisted profiles allow five runs.
+    profile_parallel_limits: dict[str, Annotated[int, Field(strict=True, ge=1, le=5)]] = Field(
+        default_factory=dict
+    )
     max_auto_hops: int = Field(default=3, ge=1)
     max_child_depth: int = Field(default=3, ge=0, le=10)
     max_child_wait_seconds: int = Field(default=600, ge=10, le=7200)

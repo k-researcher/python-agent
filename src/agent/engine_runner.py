@@ -18,6 +18,7 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from agent import tool_progress
 from agent.config import EngineProfileSettings
 from agent.engine import (
     ApprovalCancellation,
@@ -354,6 +355,7 @@ class EngineRunner:
             )
             return
         pending: list[PendingEvent] = []
+        stop_reason: str | None = None
         delta: tuple[str, str] | None = None
         close_stream = False
         async with self.factory() as db:
@@ -493,6 +495,17 @@ class EngineRunner:
                 if call.result is None:
                     call.status = "completed" if event.success else "failed"
                     call.result = {"success": event.success, "output": event.output}
+                    state = tool_progress.observe(
+                        session.tool_progress,
+                        self.fence.generation,
+                        call.name,
+                        call.arguments,
+                        call.result,
+                        datetime.now(UTC),
+                    )
+                    session.tool_progress = state
+                    if state["state"] == "blocked":
+                        stop_reason = state["reason"]
                     await self.tool_result(db, call, pending)
                 cursor[key] = {"final": True}
             elif isinstance(event, DiffEvent):
@@ -575,6 +588,8 @@ class EngineRunner:
         await publish(pending)
         if close_stream:
             self.publisher.close()
+        if stop_reason:
+            await self.finish("stopped", stop_reason, error=tool_progress.REASONS[stop_reason])
 
     async def approve(self, event: ApprovalEvent) -> None:
         self.seen_requests.add(event.request_id)

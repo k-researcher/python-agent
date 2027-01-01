@@ -13,7 +13,11 @@ test("global activity shows steps, elapsed time, Stop and cross-project navigati
   await page.route("**/api/monitor", route => {
     hits += 1;
     return route.fulfill({ json: [
-      { ...row, status: stopped ? "stopped" : "running", duration_seconds: hits > 1 ? 15 : 10 },
+      { ...row, status: stopped ? "stopped" : "running", duration_seconds: hits > 1 ? 15 : 10,
+        progress: stopped ? null : {
+          actions: 3, errors: 0, repeats: 2, stagnant_actions: 2, stagnant_seconds: 8,
+          last_progress_at: "2026-10-06T10:00:12Z", evidence: "read", state: "warning", reason: "repeated_result",
+        } },
       { ...row, session_id: "s2", project_id: "p2", project: "Второй проект", title: "Подготовка ответа",
         action_kind: "assistant", cost: "0", status: "awaiting_confirmation" },
     ] });
@@ -43,6 +47,8 @@ test("global activity shows steps, elapsed time, Stop and cross-project navigati
   const first = page.locator('[data-monitor-id="s1"]');
   const second = page.locator('[data-monitor-id="s2"]');
   await expect(first).toContainText("Шаг: read_file");
+  await expect(first).toContainText("Повторяется тот же результат");
+  await expect(first).toContainText("повторов 2");
   await expect(first).toContainText("Стоимость: $0.03");
   await expect(second).toContainText("Второй проект");
   await expect(second).toContainText("Шаг: отвечает");
@@ -57,6 +63,7 @@ test("global activity shows steps, elapsed time, Stop and cross-project navigati
   });
   await stop.press("Enter");
   await expect(first).toContainText("Остановлена");
+  await expect(first.locator(".monitor-progress")).toHaveCount(0);
   expect(stops).toEqual(["POST"]);
   await expect(page).not.toHaveURL(/\/s\/s1$/);
   await second.locator(".monitor-open").click();

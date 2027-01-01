@@ -59,6 +59,7 @@ from agent.schemas import (
     KnowledgeDocumentRead,
     MessageCreate,
     MessageRead,
+    MonitorProgressRead,
     MonitorRowRead,
     OutboundAuditRead,
     ProjectCreate,
@@ -343,7 +344,9 @@ async def monitor_rows(
                 model=row.model,
                 mode=row.mode,
                 action_kind=row.action_kind,
-                action_text=row.action_text,
+                # A correction notice can contain rejected arguments. Only expose tool names.
+                action_text=row.action_text if row.action_kind == "tool" else "",
+                progress=MonitorProgressRead.model_validate(row.progress) if row.progress else None,
                 duration_seconds=row.duration_seconds,
                 idle_seconds=row.idle_seconds,
                 cost=str(usage.known_cost),

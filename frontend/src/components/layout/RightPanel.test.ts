@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import RightPanel from "./RightPanel.vue";
-import type { MonitorRow } from "../../api/types";
+import type { MonitorProgress, MonitorRow } from "../../api/types";
+import { formatLocalTime } from "../../time";
 
 const context = {
   approximate_tokens: 20,
@@ -44,6 +45,7 @@ it("shows global activity and keeps Stop separate from opening a session", async
   expect(row.text()).toContain("Шаг: read_file");
   expect(row.text()).toContain("1 м 5 с");
   expect(row.text()).toContain("$0.03");
+  expect(row.find(".monitor-progress").exists()).toBe(false);
   await row.get(".monitor-stop").trigger("click");
   expect(wrapper.emitted("stopSession")).toEqual([["global"]]);
   expect(wrapper.emitted("openSession")).toBeUndefined();
@@ -51,6 +53,45 @@ it("shows global activity and keeps Stop separate from opening a session", async
   expect(wrapper.emitted("openSession")).toEqual([["global"]]);
   await wrapper.get('[data-tab="context"]').trigger("click");
   expect(wrapper.emitted("monitorActive")?.at(-1)).toEqual([false]);
+});
+
+it("shows repeated actions, the last useful result and recovery separately from session status", async () => {
+  const progress: MonitorProgress = {
+    actions: 3, errors: 0, repeats: 2, stagnant_actions: 2, stagnant_seconds: 61,
+    last_progress_at: "2026-10-06T10:00:12Z", evidence: "read", state: "warning", reason: "repeated_result",
+  };
+  const wrapper = mountPanel({ monitorRows: [{ ...monitorRow, progress }] });
+  await wrapper.get('[data-tab="monitor"]').trigger("click");
+  const panel = wrapper.get(".monitor-progress");
+  expect(panel.text()).toContain("Действий 3 · повторов 2 · ошибок 0");
+  expect(panel.text()).toContain("Шагов без прогресса 2 · 1 м 1 с");
+  expect(panel.text()).toContain(formatLocalTime(progress.last_progress_at, { seconds: true }));
+  expect(panel.text()).toContain("новые данные");
+  expect(panel.get('[data-state="warning"]').text()).toContain("Повторяется тот же результат");
+  expect(wrapper.get(".monitor-status").text()).toBe("Выполняется");
+  await wrapper.setProps({ monitorRows: [{ ...monitorRow, status: "completed", progress: {
+    ...progress, actions: 4, state: "normal", reason: null, evidence: "mutation", stagnant_actions: 0,
+  } }] });
+  expect(panel.find("strong").exists()).toBe(false);
+  expect(panel.text()).not.toContain("Шагов без прогресса");
+  expect(panel.text()).toContain("внесены изменения");
+  expect(panel.text()).not.toContain("проверка прошла");
+  expect(wrapper.get(".monitor-status").text()).toBe("Завершена");
+});
+
+it("shows the reason for a blocked run even without a successful tool", async () => {
+  const progress: MonitorProgress = {
+    actions: 3, errors: 3, repeats: 2, stagnant_actions: 3, stagnant_seconds: 6,
+    last_progress_at: null, evidence: null, state: "blocked", reason: "invalid_tool_call",
+  };
+  const wrapper = mountPanel({ monitorRows: [{ ...monitorRow, status: "stopped", action_kind: "user", progress }] });
+  await wrapper.get('[data-tab="monitor"]').trigger("click");
+  expect(wrapper.get('[data-state="blocked"]').text()).toContain("Некорректный вызов инструмента");
+  expect(wrapper.get(".monitor-progress").text()).toContain("ошибок 3");
+  expect(wrapper.get(".monitor-progress").text()).not.toContain("Прогресс");
+  expect(wrapper.get(".monitor-status").text()).toBe("Остановлена");
+  expect(wrapper.text()).not.toContain("ждёт модель");
+  expect(wrapper.find(".monitor-stop").exists()).toBe(false);
 });
 
 it.each([["assistant", "отвечает"], ["user", "ждёт модель"], ["none", "—"]] as const)(

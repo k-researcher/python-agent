@@ -263,6 +263,19 @@ export type TimelineItem =
   | { kind: "tool"; call: ToolCallView }
   | { kind: "summary"; message: Message }
   | { kind: "streaming"; content: string; reasoning: string; stats?: ReasoningStats };
+
+export interface MonitorProgress {
+  actions: number;
+  repeats: number;
+  errors: number;
+  stagnant_actions: number;
+  stagnant_seconds: number;
+  last_progress_at: string | null;
+  evidence: "read" | "mutation" | "check_passed" | "check_failed" | "result" | null;
+  state: "normal" | "warning" | "blocked";
+  reason: "repeated_error" | "repeated_result" | "no_progress" | "invalid_tool_call" | "failed_check" | null;
+}
+
 export interface MonitorRow {
   session_id: string;
   parent_id: string | null;
@@ -276,6 +289,7 @@ export interface MonitorRow {
   action_text: string;
   duration_seconds: number;
   idle_seconds: number;
+  progress?: MonitorProgress | null;
   cost: string;
   has_unknown_cost: boolean;
 }

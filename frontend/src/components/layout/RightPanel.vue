@@ -5,7 +5,7 @@
 import { computed, nextTick, ref } from "vue";
 import { Bot, ClipboardList, Puzzle, Activity, ChevronRight } from "lucide-vue-next";
 import type { ContextStats } from "./types";
-import type { MonitorRow } from "../../api/types";
+import type { MonitorProgress, MonitorRow } from "../../api/types";
 import { formatLocalTime } from "../../time";
 import { auditStatusLabel, sessionStatusLabel, statusTone } from "./status";
 
@@ -68,6 +68,22 @@ function actionLabel(row: MonitorRow): string {
   if (row.action_kind === "user") return "ждёт модель";
   return "—";
 }
+
+const progressReason: Record<NonNullable<MonitorProgress["reason"]>, string> = {
+  repeated_error: "Повторяется ошибка инструмента",
+  repeated_result: "Повторяется тот же результат",
+  no_progress: "Нет новых данных",
+  invalid_tool_call: "Некорректный вызов инструмента",
+  failed_check: "Проверка снова не прошла",
+};
+
+const progressEvidence: Record<NonNullable<MonitorProgress["evidence"]>, string> = {
+  read: "новые данные",
+  mutation: "внесены изменения",
+  check_passed: "проверка прошла",
+  check_failed: "проверка не прошла",
+  result: "новый результат",
+};
 
 function duration(seconds: number): string {
   const value = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
@@ -227,7 +243,25 @@ function onTabKeydown(event: KeyboardEvent, tabId: TabId): void {
             <span class="monitor-title">{{ row.title || "Без названия" }}</span>
             <span class="muted monitor-project">{{ row.project || "Без проекта" }}</span>
             <span class="status-pill monitor-status" :style="statusTone(row.status)">{{ sessionStatusLabel(row.status) }}</span>
-            <span class="monitor-action">Шаг: {{ actionLabel(row) }}</span>
+            <span v-if="!row.progress || canStop(row) || row.action_kind === 'tool'" class="monitor-action">
+              Шаг: {{ actionLabel(row) }}
+            </span>
+            <span v-if="row.progress" class="monitor-progress">
+              <strong v-if="row.progress.state !== 'normal'" :data-state="row.progress.state">
+                {{ row.progress.state === "blocked" ? "Нужна проверка" : "Предупреждение" }}
+                · {{ row.progress.reason ? progressReason[row.progress.reason] : "Нет прогресса" }}
+              </strong>
+              <span title="Действия и ошибки за запуск. Повторы среди последних 20 действий.">
+                Действий {{ row.progress.actions }} · повторов {{ row.progress.repeats }} · ошибок {{ row.progress.errors }}
+              </span>
+              <span v-if="row.progress.stagnant_actions">
+                Шагов без прогресса {{ row.progress.stagnant_actions }} · {{ duration(row.progress.stagnant_seconds) }}
+              </span>
+              <span v-if="row.progress.last_progress_at" class="muted">
+                Прогресс {{ formatLocalTime(row.progress.last_progress_at, { seconds: true }) }}
+                <template v-if="row.progress.evidence"> · {{ progressEvidence[row.progress.evidence] }}</template>
+              </span>
+            </span>
             <span class="muted monitor-time">Время: {{ duration(row.duration_seconds) }}</span>
             <span v-if="hasCost(row)" class="monitor-cost">Стоимость: ${{ row.cost }}{{ row.has_unknown_cost ? " + неизвестная часть" : "" }}</span>
           </button>
@@ -429,6 +463,9 @@ function onTabKeydown(event: KeyboardEvent, tabId: TabId): void {
 .monitor-title { font-weight: 600; }
 .monitor-project, .monitor-action, .monitor-time, .monitor-cost { font-size: 12px; }
 .monitor-status { white-space: normal; }
+.monitor-progress { display: grid; gap: 4px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.monitor-progress [data-state="warning"] { color: var(--warning); }
+.monitor-progress [data-state="blocked"] { color: var(--danger); }
 .monitor-stop { align-self: flex-start; margin: 0 10px 10px; }
 .monitor-stop:disabled { cursor: wait; }
 .monitor-error { color: var(--danger); font-size: 13px; }

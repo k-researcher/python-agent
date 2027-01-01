@@ -247,6 +247,7 @@ class Session(Base):
     owner_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     configuration: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    tool_progress: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     budget_state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, default=None)
     inbox_hop: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     notify_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
