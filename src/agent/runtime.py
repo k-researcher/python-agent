@@ -20,7 +20,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import attributes, selectinload
 
-from agent import autonomy
+from agent import autonomy, tool_progress
 from agent.checkpoints import load_context_rows
 from agent.config import Settings
 from agent.context_inference import TRANSIENT_KINDS, ContextInference, InferenceResult
@@ -881,6 +881,43 @@ class AgentSupervisor:
                     await db.commit()
                     await publish(pending)
 
+    @staticmethod
+    def _observe_result(session: Session, call: ToolCall, result: dict[str, Any]) -> str:
+        state = tool_progress.observe(
+            session.tool_progress,
+            session.run_generation,
+            call.name,
+            call.arguments,
+            result,
+            utcnow(),
+        )
+        session.tool_progress = state
+        # Keep the actual tool output intact. Guidance belongs in the model's history.
+        if state["state"] == "warning":
+            result = {**result, "runtime_notice": tool_progress.WARNING}
+        return json.dumps(result, ensure_ascii=False)
+
+    async def _stop_if_stalled(self, db: Any, session: Session) -> bool:
+        state = session.tool_progress
+        if (
+            not state
+            or state["generation"] != session.run_generation
+            or state["state"] != "blocked"
+        ):
+            return False
+        reason = state["reason"]
+        pending = await finish_run(
+            db,
+            session.id,
+            session.run_generation,
+            "stopped",
+            reason=reason,
+            error=tool_progress.REASONS[reason] + " Уточните задачу или измените способ проверки.",
+        )
+        if pending:
+            await self._commit_stop(db, session.id, pending)
+        return True
+
     async def _stop_session_by_budget(
         self,
         db: Any,
@@ -904,6 +941,9 @@ class AgentSupervisor:
             return
         pending = [*(pending_events or []), *pending]
         await mark_budget_stop(db, session_id, generation, reason)
+        await self._commit_stop(db, session_id, pending)
+
+    async def _commit_stop(self, db: Any, session_id: str, pending: list[PendingEvent]) -> None:
         cancelled = await self._cancel_unfinished_tool_calls(db, session_id)
         if cancelled:
             pending.append(
@@ -1259,7 +1299,17 @@ class AgentSupervisor:
                     )
                 )
                 invalid_replies += 1
-                if invalid_replies > MAX_INVALID_CALL_REPLIES:
+                session.tool_progress = tool_progress.observe(
+                    session.tool_progress,
+                    session.run_generation,
+                    "invalid_tool_call",
+                    {"calls": [call["function"] for call in normalized_calls]},
+                    {"success": False},
+                    utcnow(),
+                    invalid_attempt=invalid_replies,
+                    invalid_limit=MAX_INVALID_CALL_REPLIES,
+                )
+                if session.tool_progress["state"] == "blocked":
                     await db.commit()
                     raise guard_error(
                         LLMErrorKind.invalid_response, "Некорректный вызов инструмента"
@@ -1313,6 +1363,8 @@ class AgentSupervisor:
                 )
                 session = (await db.execute(query)).scalar_one_or_none()
                 if session is None or session.status in TERMINAL_STATUSES:
+                    return
+                if await self._stop_if_stalled(db, session):
                     return
                 rows = await load_context_rows(db, session_id)
                 attributes.set_committed_value(session, "messages", rows)
@@ -1502,6 +1554,8 @@ class AgentSupervisor:
                     await publish(pending)
                     return
 
+                # Invalid replies are recorded in the inference task's own transaction.
+                await db.refresh(session, attribute_names=["tool_progress"])
                 rules = await autonomy.current_policy(db, session)
                 requires_approval = False
                 independent_reads: list[ToolCall] = []
@@ -1546,6 +1600,7 @@ class AgentSupervisor:
                             if confirmation:
                                 await autonomy.check_repeat(db, session, name, arguments)
                     except Exception as exc:
+                        failure = {"success": False, "error": str(exc)}
                         call = ToolCall(
                             id=call_id,
                             session_id=session.id,
@@ -1554,7 +1609,7 @@ class AgentSupervisor:
                             risk_level="unavailable",
                             policy_stamp=policy,
                             status=ToolCallStatus.error.value,
-                            result={"success": False, "error": str(exc)},
+                            result=failure,
                         )
                         db.add(call)
                         await append_message(
@@ -1562,7 +1617,7 @@ class AgentSupervisor:
                             session.id,
                             role="tool",
                             tool_call_id=call_id,
-                            content=json.dumps(call.result, ensure_ascii=False),
+                            content=self._observe_result(session, call, failure),
                         )
                         continue
 
@@ -1619,10 +1674,14 @@ class AgentSupervisor:
                     },
                     session.id,
                 )
+                if await self._stop_if_stalled(db, session):
+                    return
                 if requires_approval:
                     for ready in independent_reads:
                         try:
                             if not await self._execute_tool_call(db, session, ready):
+                                return
+                            if await self._stop_if_stalled(db, session):
                                 return
                         except BudgetExceeded as error:
                             await self._stop_session_by_budget(
@@ -1700,9 +1759,11 @@ class AgentSupervisor:
                     session.id,
                     role="tool",
                     tool_call_id=call.id,
-                    content=json.dumps(call.result, ensure_ascii=False),
+                    content=self._observe_result(session, call, call.result),
                 )
                 await db.commit()
+                if await self._stop_if_stalled(db, session):
+                    return "stopped"
                 processed = True
                 continue
 
@@ -1713,12 +1774,14 @@ class AgentSupervisor:
             if approval is None or approval.status == ApprovalStatus.approved.value:
                 group = [call]
                 if self._may_run_in_parallel(session, call):
-                    group += self._parallel_followers(session, unfinished[index:])
+                    group += self._parallel_followers(session, call, unfinished[index:])
                 if len(group) > 1:
                     index += len(group) - 1
                     if not await self._execute_parallel(db, session, group):
                         return "stopped"
                 elif not await self._execute_tool_call(db, session, call):
+                    return "stopped"
+                if await self._stop_if_stalled(db, session):
                     return "stopped"
                 processed = True
 
@@ -1758,16 +1821,24 @@ class AgentSupervisor:
         await db.refresh(call, attribute_names=["status"])
         return claimed.rowcount == 1
 
-    def _parallel_followers(self, session: Session, rest: list[ToolCall]) -> list[ToolCall]:
+    def _parallel_followers(
+        self, session: Session, first: ToolCall, rest: list[ToolCall]
+    ) -> list[ToolCall]:
         """Return the calls right after a parallel-safe call that may join its group.
 
         A follower is a queued call without an approval whose tool is parallel safe.
         The group stops at the first call that is not.
         """
         followers: list[ToolCall] = []
+        # Re-evaluate progress between waves. Never launch a burst of identical reads.
+        seen = {tool_progress.call_key(first.name, first.arguments)}
         for call in rest:
-            if not self._may_run_in_parallel(session, call):
+            if len(seen) >= PARALLEL_TOOL_LIMIT or not self._may_run_in_parallel(session, call):
                 break
+            key = tool_progress.call_key(call.name, call.arguments)
+            if key in seen:
+                break
+            seen.add(key)
             followers.append(call)
         return followers
 
@@ -2008,7 +2079,7 @@ class AgentSupervisor:
             session.id,
             role="tool",
             tool_call_id=call.id,
-            content=json.dumps(result, ensure_ascii=False),
+            content=self._observe_result(session, call, result),
         )
         event = await add_event(
             db,

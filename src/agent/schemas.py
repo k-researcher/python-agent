@@ -118,6 +118,22 @@ class SessionCreate(BaseModel):
         return self
 
 
+class MonitorProgressRead(BaseModel):
+    """Only public counters and fixed codes, never tool inputs, outputs or fingerprints."""
+
+    actions: int
+    repeats: int
+    errors: int
+    stagnant_actions: int
+    stagnant_seconds: int
+    last_progress_at: UtcDatetime | None
+    evidence: Literal["read", "mutation", "check_passed", "check_failed", "result"] | None
+    state: Literal["normal", "warning", "blocked"]
+    reason: Literal[
+        "repeated_error", "repeated_result", "no_progress", "invalid_tool_call", "failed_check"
+    ] | None
+
+
 class MonitorRowRead(BaseModel):
     """One agent in the "now working" list: active and recently finished sessions."""
 
@@ -135,6 +151,7 @@ class MonitorRowRead(BaseModel):
     idle_seconds: int
     cost: str
     has_unknown_cost: bool
+    progress: MonitorProgressRead | None = None
 
 
 class SessionRead(BaseModel):

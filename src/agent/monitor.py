@@ -6,11 +6,13 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.models import Message, Project, Session, SessionStatus, ToolCall
+from agent.tool_progress import public_progress
 
 _WORKING_STATUSES = {SessionStatus.running.value, SessionStatus.pending.value}
 _AWAITING_STATUSES = {SessionStatus.awaiting_confirmation.value}
@@ -41,6 +43,7 @@ class SessionRow:
     action_kind: str = "none"
     action_text: str = ""
     title: str = ""
+    progress: dict[str, Any] | None = None
 
 
 def format_duration(seconds: int | float) -> str:
@@ -337,6 +340,9 @@ async def collect(
                     action_kind=kind,
                     action_text=text[:200],
                     title=session.title or "",
+                    progress=public_progress(
+                        session.tool_progress, session.run_generation, session.status, current
+                    ),
                 ),
                 last_time,
             )

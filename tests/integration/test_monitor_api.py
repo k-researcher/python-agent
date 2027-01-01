@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from agent.database import session_factory
-from agent.models import OutboundAudit, Session, SessionStatus, ToolCall, ToolCallStatus
+from agent.models import Message, OutboundAudit, Session, SessionStatus, ToolCall, ToolCallStatus
+from agent.tool_progress import observe
 from tests.integration.helpers import authed_client
 
 
@@ -85,6 +87,7 @@ def test_monitor_lists_agents_with_step_project_and_cost(tmp_path: Path) -> None
             "action_text": "write_file",
             "duration_seconds": 0,
             "idle_seconds": 0,
+            "progress": None,
             "cost": "0.03",
             "has_unknown_cost": False,
         }
@@ -92,6 +95,56 @@ def test_monitor_lists_agents_with_step_project_and_cost(tmp_path: Path) -> None
         assert rows[child]["parent_id"] == parent
         order = [row["session_id"] for row in client.get("/api/monitor").json()]
         assert order.index(working) < order.index(child)
+
+
+def test_monitor_shows_only_public_progress_of_current_run(tmp_path: Path) -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+
+    async def seed(session_id: str, generation: int) -> None:
+        async with session_factory() as db:
+            session = await db.get(Session, session_id)
+            assert session is not None
+            session.run_generation = generation
+            # While waiting for approval elapsed time ends at the last observed action.
+            session.status = SessionStatus.awaiting_confirmation.value
+            state = None
+            for index in range(3):
+                state = observe(
+                    state,
+                    1,
+                    "read_file",
+                    {"path": "private-path"},
+                    {"success": True, "output": {"content": "private-result"}},
+                    start + timedelta(seconds=index),
+                )
+            session.tool_progress = state
+            db.add(Message(session_id=session_id, role="user", content="private-notice"))
+            await db.commit()
+
+    with authed_client() as client:
+        project = client.post(
+            "/api/projects", json={"name": "Monitor", "root_path": str(tmp_path)}
+        ).json()["id"]
+        current = _session(client, project, "Current")
+        resumed = _session(client, project, "Resumed")
+        asyncio.run(seed(current, 1))
+        asyncio.run(seed(resumed, 2))
+        response = client.get("/api/monitor")
+        assert response.status_code == 200, response.text
+        assert "private-" not in response.text
+        rows = {row["session_id"]: row for row in response.json()}
+        assert rows[resumed]["progress"] is None
+        assert rows[current]["progress"] == {
+            "actions": 3,
+            "errors": 0,
+            "repeats": 2,
+            "stagnant_actions": 2,
+            "stagnant_seconds": 2,
+            "last_progress_at": "2026-01-01T00:00:00Z",
+            "evidence": "read",
+            "state": "warning",
+            "reason": "repeated_result",
+        }
 
 
 def test_monitor_keeps_agents_from_all_projects_beyond_the_cli_limit(tmp_path: Path) -> None:
