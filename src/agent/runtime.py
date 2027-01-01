@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import attributes, selectinload
 
 from agent import autonomy, tool_progress
@@ -72,6 +73,7 @@ from agent.modes import ROLE_PROFILES
 from agent.queue import RedisTaskQueue
 from agent.reasoning import EFFORT_ORDER, ReasoningDecision, decide, lower_effort
 from agent.response_validation import arguments_object
+from agent.run_admission import RunAdmission
 from agent.run_finish import finish_run
 from agent.sandbox import policy_from_settings
 from agent.security import restricted_files
@@ -211,6 +213,18 @@ def _history_safe_call(call: dict[str, Any]) -> dict[str, Any]:
     return {**call, "function": function}
 
 
+async def _check_entry_fence(db: AsyncSession, fence: RunFence) -> None:
+    """Retry only at a transaction boundary, before any work or side effect."""
+    for attempt in range(3):
+        try:
+            await fence_check(db, fence)
+            return
+        except DBAPIError as error:
+            await db.rollback()
+            if not retryable(error) or attempt == 2:
+                raise
+
+
 class AgentSupervisor:
     def __init__(self, settings: Settings, registry: ToolRegistry | None = None) -> None:
         self.settings = settings
@@ -227,12 +241,17 @@ class AgentSupervisor:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         # The generation that each task in _tasks was scheduled for (None: not known).
         self._task_generation: dict[str, int | None] = {}
-        # A waited child's continuation uses its parent's slot, including after approval.
+        # Waited children may need a local continuation after a remote approval.
         self._waited_children: set[str] = set()
         # Tasks of older generations that still finish, with their session; kept referenced
         # until they end, and cancelled by Stop of the session and by shutdown.
         self._finishing: dict[asyncio.Task[None], str] = {}
+        # Bound live root jobs (including parked parents). All executing runs, including
+        # children, additionally compete for the same pool of execution permits.
         self._semaphore = asyncio.Semaphore(settings.max_parallel_sessions)
+        self._admission = RunAdmission(
+            settings.max_parallel_sessions, settings.profile_parallel_limits
+        )
         self._engine_registry: EngineRegistry | None = None
         self._engine_slots: dict[str, asyncio.Semaphore] = {}
         self._engine_sessions: dict[str, asyncio.Lock] = {}
@@ -760,16 +779,15 @@ class AgentSupervisor:
         session_id: str,
         generation: int | None = None,
         *,
-        use_slot: bool = True,
         owned_fence: RunFence | None = None,
     ) -> None:
         token = CURRENT_FENCE.set(None)
         try:
-            async with (
-                self._semaphore
-                if use_slot and session_id not in self._waited_children
-                else nullcontext()
-            ):
+            async with session_factory() as db:
+                parent_id = await db.scalar(
+                    select(Session.parent_id).where(Session.id == session_id)
+                )
+            async with self._semaphore if parent_id is None else nullcontext():
                 await self._execute_run(session_id, generation, owned_fence)
         finally:
             CURRENT_FENCE.reset(token)
@@ -799,7 +817,27 @@ class AgentSupervisor:
         run = asyncio.current_task()
         keeper = asyncio.create_task(self._keep_lease(fence, run), name=f"lease-{session_id}")
         try:
-            await self._run(session_id)
+            # Keep the fence alive even while queued. Never hold a DB transaction
+            # across admission, and recheck ownership before entering the runtime.
+            async with session_factory() as db:
+                profile, parent_id, mode, root = (
+                    await db.execute(
+                        select(
+                            Session.llm_profile, Session.parent_id, Session.mode, Project.root_path
+                        )
+                        .join(Project, Project.id == Session.project_id)
+                        .where(Session.id == session_id)
+                    )
+                ).one()
+            async with self._admission.run(
+                profile,
+                Path(root).resolve(),
+                child=parent_id is not None,
+                writer=ROLE_PROFILES.get(mode) != "ask",
+            ):
+                async with session_factory() as db:
+                    await _check_entry_fence(db, fence)
+                await self._run(session_id)
         except asyncio.CancelledError as error:
             # The completed database frames can still own a SQLite cursor after
             # connection close. Release it before lease cleanup opens a writer.
@@ -1346,14 +1384,7 @@ class AgentSupervisor:
             async with session_factory() as db:
                 fence = CURRENT_FENCE.get()
                 if fence is not None:
-                    for attempt in range(3):
-                        try:
-                            await fence_check(db, fence)
-                            break
-                        except DBAPIError as error:
-                            await db.rollback()
-                            if not retryable(error) or attempt == 2:
-                                raise
+                    await _check_entry_fence(db, fence)
                 query = (
                     select(Session)
                     .where(Session.id == session_id)
@@ -2263,19 +2294,22 @@ class AgentSupervisor:
             self._waited_children.add(child_id)
             # Register the waited run, so that a Stop of the child cancels it.
             task = asyncio.create_task(
-                self._run_guarded(child_id, 1, use_slot=False, owned_fence=child_fence),
+                self._run_guarded(child_id, 1, owned_fence=child_fence),
                 name=f"agent-child-{child_id}",
             )
             self._tasks[child_id] = task
             self._task_generation[child_id] = 1
             try:
-                await self._wait_child_terminal(parent.id, child_id, task)
-            except BudgetExceeded:
-                await self.stop_scoped(child_id, 1)
-                raise
-            except asyncio.CancelledError:
-                await self.stop_scoped(child_id, 1)
-                raise
+                async with self._admission.waiting():
+                    try:
+                        await self._wait_child_terminal(parent.id, child_id, task)
+                    except (BudgetExceeded, asyncio.CancelledError):
+                        await self.stop_scoped(child_id, 1)
+                        raise
+                if parent_fence is not None:
+                    async with session_factory() as db:
+                        await _check_entry_fence(db, parent_fence)
+                        await self._check_tool_budget(db, parent.id)
             finally:
                 self._waited_children.discard(child_id)
                 if self._tasks.get(child_id) is task and task.done():
@@ -2339,6 +2373,18 @@ class AgentSupervisor:
                     if failure is not None:
                         raise failure
                 now = loop.time()
+                # The Redis consumer may already be full of waiting parents. An approved
+                # continuation can compete locally for the same generation's DB fence.
+                if (
+                    self.task_queue is not None
+                    and child_id in self._waited_children
+                    and current.done()
+                    and child.status == SessionStatus.pending.value
+                    and child.owner_token is None
+                ):
+                    self._tasks[child_id] = asyncio.create_task(
+                        self._run_guarded(child_id, 1), name=f"agent-resume-{child_id}"
+                    )
                 awaiting_approval = child.status == SessionStatus.awaiting_confirmation.value
                 if not paused and not awaiting_approval:
                     remaining -= now - checked_at
