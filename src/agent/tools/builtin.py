@@ -304,9 +304,26 @@ class GlobTool(Tool):
         return {"paths": matches[:limit], "truncated": len(matches) > limit}
 
 
+def _read_file_cursor(prefix: str, following: str) -> dict[str, int]:
+    """Locate the first unseen text in read_file's splitlines() coordinates."""
+    lines = prefix.splitlines(keepends=True)
+    if not lines:
+        return {"start_line": 1, "start_char": 0}
+    # After a separator (including a split CRLF), or just before the separator
+    # of a complete line, read_file must start at the next line, not past EOL.
+    if lines[-1][-1].splitlines() == [""] or following.splitlines() == [""]:
+        return {"start_line": len(lines) + 1, "start_char": 0}
+    return {"start_line": len(lines), "start_char": len(lines[-1])}
+
+
 class ReadManyTool(Tool):
     name = "read_many"
-    description = "Read several UTF-8 text files inside the selected project."
+    description = (
+        "Read a bounded UTF-8 preview in input order. If next_index is present, "
+        "call read_many on paths[next_index:] with the same per-file limit. "
+        "For truncated files, call read_file with paths[i] and the cursor in "
+        "read_file[str(i)]. Indices start at zero in each request."
+    )
     risk_level = RiskLevel.read_only
     parallel_safe = True
     input_schema = {
@@ -339,23 +356,63 @@ class ReadManyTool(Tool):
         guard = PathGuard(project_root)
         fs = _safe_fs(project_root)
         files: list[dict[str, Any]] = []
-        for value in paths:
-            relative = value
+        cursors: dict[str, dict[str, int]] = {}
+        # Leave room for the outer JSON, next_index and an optional runtime notice.
+        remaining = READ_FILE_PAGE_BYTES - 1024
+        cursor_bytes = 64  # Two-digit index and two offsets bounded by MAX_TEXT_BYTES.
+        for index, value in enumerate(paths):
+            if remaining < 1024:
+                break
+            content = None
             try:
                 # The file layer validates the raw path first: platform name forms and
                 # link entries are refused before anything resolves the path. PathGuard
                 # afterwards only normalizes the display name of a validated path.
-                content = redact_project_text(fs.read_text(value, max_bytes=MAX_TEXT_BYTES))
+                raw = fs.read_text(value, max_bytes=MAX_TEXT_BYTES, single_link=True)
                 path = guard.resolve(value)
-                relative = str(path.relative_to(project_root))
+                row: dict[str, Any] = {
+                    "path": redact_project_text(str(path.relative_to(project_root))),
+                    "content": "",
+                    "truncated": False,
+                }
+                content = redact_project_text(raw)
             except (ToolError, OSError, RuntimeError, ValueError) as exc:
-                files.append({"path": relative, "error": str(exc)})
-                continue
-            truncated = len(content.encode("utf-8")) > max_bytes
-            if truncated:
-                content = _truncate_utf8(content, max_bytes)
-            files.append({"path": relative, "content": content, "truncated": truncated})
-        return {"files": files}
+                row = {"path": redact_project_text(value), "error": redact_project_text(str(exc))}
+
+            # Count the escaped path/error, row separator and possible read_file cursor.
+            try:
+                overhead = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
+            except UnicodeEncodeError:
+                files.append({"path": "[omitted]", "error": "Invalid UTF-8 path"})
+                break
+            room = remaining - overhead - cursor_bytes
+            if room < 6:
+                if files:
+                    break
+                # Never return an empty page pointing back at the same oversized entry.
+                files.append({"path": "[omitted]", "error": "Path or error exceeds page size"})
+                break
+            remaining -= overhead
+            if content is not None:
+                preview = _truncate_utf8(content, min(max_bytes, room))
+                size = _json_text_bytes(preview)
+                if size > room:
+                    preview = _line_fragment(preview, room)
+                    size = _json_text_bytes(preview)
+                row["content"] = preview
+                remaining -= size
+                if len(preview) < len(content):
+                    row["truncated"] = True
+                    cursors[str(index)] = _read_file_cursor(preview, content[len(preview)])
+                    remaining -= cursor_bytes
+            files.append(row)
+
+        page: dict[str, Any] = {"files": files}
+        if cursors:
+            page["read_file"] = cursors
+        if len(files) < len(paths):
+            page["next_index"] = len(files)
+        return page
 
 
 def _reviewed_text(fs: ProjectFS, context: ToolContext, path: str) -> str:
