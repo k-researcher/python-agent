@@ -3,10 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections import Counter
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ProfileUsage:
+    limit: int
+    effective_limit: int
+    active: int
+    queued: int
+
+
+@dataclass(frozen=True)
+class AdmissionSnapshot:
+    global_limit: int
+    active: int
+    queued: int
+    profiles: dict[str, ProfileUsage]
 
 
 @dataclass(eq=False)
@@ -35,6 +52,21 @@ class RunAdmission:
         self._active: set[_Request] = set()
         self._queue: list[_Request] = []
 
+    def _limit(self, profile: str | None) -> int:
+        return self.limits.get(profile, 5) if profile else self.capacity
+
+    def snapshot(self, public_profiles: Iterable[str]) -> AdmissionSnapshot:
+        """Count permits synchronously. Only catalogue IDs may leave the scheduler."""
+        active = Counter(item.profile for item in self._active)
+        queued = Counter(item.profile for item in self._queue)
+        profiles = {}
+        for profile in public_profiles:
+            limit = self._limit(profile)
+            profiles[profile] = ProfileUsage(
+                limit, min(limit, self.capacity), active[profile], queued[profile]
+            )
+        return AdmissionSnapshot(self.capacity, len(self._active), len(self._queue), profiles)
+
     def _dispatch(self) -> None:
         # No await between testing capacity and granting a reservation.
         earlier: list[_Request] = []
@@ -42,7 +74,7 @@ class RunAdmission:
             if len(self._active) >= self.capacity:
                 break
             active = self._active
-            limit = self.limits.get(item.profile, 5) if item.profile else self.capacity
+            limit = self._limit(item.profile)
             if (
                 sum(other.profile == item.profile for other in active) >= limit
                 or any(item.conflicts(other) for other in active)

@@ -19,7 +19,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import attributes, selectinload
+from sqlalchemy.orm import attributes, load_only, selectinload
 
 from agent import autonomy, tool_progress
 from agent.checkpoints import load_context_rows
@@ -73,17 +73,19 @@ from agent.modes import ROLE_PROFILES
 from agent.queue import RedisTaskQueue
 from agent.reasoning import EFFORT_ORDER, ReasoningDecision, decide, lower_effort
 from agent.response_validation import arguments_object
-from agent.run_admission import RunAdmission
+from agent.run_admission import AdmissionSnapshot, RunAdmission
 from agent.run_finish import finish_run
 from agent.sandbox import policy_from_settings
 from agent.security import restricted_files
 from agent.session_budget import check_budget
 from agent.session_budget_store import (
     BudgetExceeded,
+    budget_block_reason,
     budget_limits,
     load_budget_usage,
     mark_budget_stop,
     record_step,
+    run_started_at,
 )
 from agent.session_fence import (
     CURRENT_FENCE,
@@ -353,6 +355,7 @@ class AgentSupervisor:
         """Dispatch durable pending intents whose executor is absent or expired."""
         token = CURRENT_FENCE.set(None)
         try:
+            await self._reconcile_deadlines()
             async with session_factory() as db:
                 recovered = await recover_engines(db)
                 await db.commit()
@@ -379,6 +382,46 @@ class AgentSupervisor:
                 await self.start(session_id, new_run=False, expected_generation=generation)
             except Exception:
                 logger.exception("Session %s: pending dispatch will be retried", session_id)
+
+    def _deadline_due(self, session: Session, now: datetime) -> bool:
+        started = run_started_at(session)
+        if started is None:
+            return False
+        limit = budget_limits(self.settings, session).deadline_seconds
+        return limit is not None and (now - started).total_seconds() >= limit
+
+    async def _reconcile_deadlines(self) -> None:
+        # Wall time can jump across sleep while a monotonic inference timer is paused.
+        # Read only the active snapshots. Lock and recheck only expired candidates.
+        now = datetime.now(UTC)
+        async with session_factory() as db:
+            rows = await db.scalars(
+                select(Session)
+                .options(load_only(Session.id, Session.run_generation, Session.budget_state))
+                .where(
+                    Session.engine_profile.is_(None),
+                    Session.status.in_(("pending", "running", "awaiting_confirmation")),
+                    Session.stop_requested.is_(False),
+                )
+            )
+            expired = [(s.id, s.run_generation) for s in rows if self._deadline_due(s, now)]
+        for session_id, generation in expired:
+            try:
+                async with session_factory() as db:
+                    session = await lock_session(db, session_id)
+                    if (
+                        session is not None
+                        and session.run_generation == generation
+                        and session.engine_profile is None
+                        and session.status not in TERMINAL_STATUSES
+                        and not session.stop_requested
+                        and self._deadline_due(session, datetime.now(UTC))
+                    ):
+                        await self._stop_session_by_budget(
+                            db, session_id, generation, "deadline_exceeded", cancel_executor=True
+                        )
+            except DBAPIError:
+                logger.exception("Session %s: deadline check will be retried", session_id)
 
     async def _reconcile_inbox(self) -> None:
         await promote_notices(session_factory)
@@ -433,6 +476,13 @@ class AgentSupervisor:
                 logger.exception("Pending reconciliation will be retried")
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._reconcile_signal.wait(), RECONCILE_SECONDS)
+
+    async def admission_snapshot(self, db: AsyncSession) -> AdmissionSnapshot | None:
+        """The Redis API process does not own the workers' execution permits."""
+        if self.task_queue is not None or self.settings.execution_mode != "embedded":
+            return None
+        models = await effective_registry(db, self.settings)
+        return self._admission.snapshot(models.models)
 
     async def infrastructure_status(self) -> dict[str, Any]:
         if self.task_queue is None:
@@ -659,7 +709,18 @@ class AgentSupervisor:
                     generation,
                     executor,
                 )
-            await db.execute(select(Session).where(Session.id == session_id).with_for_update())
+            record = await lock_session(db, session_id)
+            if record is None:
+                raise LookupError("Session not found")
+            reason = await budget_block_reason(
+                db, self.settings, record, datetime.now(UTC), new_run=False
+            )
+            if reason is not None:
+                if reason == "deadline_exceeded" and record.status not in TERMINAL_STATUSES:
+                    await self._stop_session_by_budget(
+                        db, session_id, record.run_generation, reason, cancel_executor=True
+                    )
+                raise ValueError(f"The session budget is exhausted: {reason}")
             query = (
                 select(Approval)
                 .where(Approval.id == approval_id)
@@ -815,6 +876,8 @@ class AgentSupervisor:
         token = CURRENT_FENCE.set(fence)
         stream_token = CURRENT_STREAMS.set(stream_run)
         run = asyncio.current_task()
+        if self._tasks.get(session_id) is run:
+            self._task_generation[session_id] = fence.generation
         keeper = asyncio.create_task(self._keep_lease(fence, run), name=f"lease-{session_id}")
         try:
             # Keep the fence alive even while queued. Never hold a DB transaction
@@ -964,6 +1027,8 @@ class AgentSupervisor:
         reason: str,
         fence: RunFence | None = None,
         pending_events: list[PendingEvent] | None = None,
+        *,
+        cancel_executor: bool = False,
     ) -> None:
         """Stop the session for a budget reason: durable reason, conditionally stopped status.
 
@@ -979,16 +1044,40 @@ class AgentSupervisor:
             return
         pending = [*(pending_events or []), *pending]
         await mark_budget_stop(db, session_id, generation, reason)
-        await self._commit_stop(db, session_id, pending)
+        await self._commit_stop(
+            db, session_id, pending, cancel_generation=generation if cancel_executor else None
+        )
 
-    async def _commit_stop(self, db: Any, session_id: str, pending: list[PendingEvent]) -> None:
+    async def _commit_stop(
+        self,
+        db: Any,
+        session_id: str,
+        pending: list[PendingEvent],
+        *,
+        cancel_generation: int | None = None,
+    ) -> None:
         cancelled = await self._cancel_unfinished_tool_calls(db, session_id)
         if cancelled:
             pending.append(
                 await add_event(db, "approval.cancelled", {"tool_call_ids": cancelled}, session_id)
             )
+        if cancel_generation is None:
+            await db.commit()
+            await publish(pending)
+            return
+        # finish_run has locked this generation. Revoke even a sleeping owner's
+        # lease and preserve the generation so the budget reason remains visible.
+        targets = self._tasks_of_generation(session_id, cancel_generation)
+        await db.execute(
+            update(Session)
+            .where(Session.id == session_id, Session.run_generation == cancel_generation)
+            .values(owner_token=None, lease_until=None)
+        )
         await db.commit()
-        await publish(pending)
+        targets.update(self._tasks_of_generation(session_id, cancel_generation))
+        for task in targets:
+            task.cancel()
+        await self._settle_stopped(targets, pending)
 
     async def _enforce_budget_before_step(self, db: Any, session_id: str, generation: int) -> bool:
         """Allow or deny the next inference step; deny stops the session. Return False on stop."""

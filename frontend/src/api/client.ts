@@ -4,6 +4,7 @@ import type {
   ChatPreferences,
   ContextStats,
   Message,
+  MonitorAdmission,
   MonitorRow,
   OutboundAudit,
   Project,
@@ -119,6 +120,8 @@ async function snapshot<T extends object>(sessionId: string, resource: string): 
 
 export const api = {
   monitor: (signal?: AbortSignal): Promise<MonitorRow[]> => request("/api/monitor", { signal }),
+  monitorAdmission: (signal?: AbortSignal): Promise<MonitorAdmission | null> =>
+    request("/api/monitor/admission", { signal, cache: "no-store" }),
   config: (): Promise<PublicConfig> => request<PublicConfig>("/api/config/public"),
   projects: (): Promise<Project[]> => request<Project[]>("/api/projects"),
   createProject: (name: string, rootPath: string): Promise<Project> =>

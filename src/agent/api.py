@@ -13,6 +13,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
 )
@@ -50,6 +51,7 @@ from agent.models import (
     ToolCall,
 )
 from agent.reasoning import validate_effort
+from agent.run_admission import AdmissionSnapshot
 from agent.runtime import TERMINAL_STATUSES, AgentSupervisor
 from agent.schemas import (
     ApprovalDecision,
@@ -321,6 +323,15 @@ async def list_sessions(
     )
     sessions = list((await db.execute(query)).scalars())
     return [await _session_read(db, session) for session in sessions]
+
+
+@router.get("/monitor/admission")
+async def monitor_admission(
+    response: Response, db: AsyncSession = Depends(get_db)
+) -> AdmissionSnapshot | None:
+    """Local execution permits and queue by profile. Distributed totals are unknown (null)."""
+    response.headers["Cache-Control"] = "no-store"
+    return await supervisor.admission_snapshot(db)
 
 
 @router.get("/monitor", response_model=list[MonitorRowRead])
@@ -1015,13 +1026,7 @@ async def resolve_approval(
         rules = await current_policy(db, session)
         if rules.enabled:
             await owner(db, request, session.project_id)
-    reason = (
-        None
-        if session.engine_profile is not None
-        else await _session_blocked(db, session, new_run=False)
-    )
-    if reason is not None:
-        raise HTTPException(409, f"The session budget is exhausted: {reason}")
+    # Approval budget checks run under the session lock with the decision.
     try:
         session_id = await supervisor.resolve_approval(
             approval_id,

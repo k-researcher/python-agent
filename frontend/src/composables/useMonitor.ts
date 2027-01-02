@@ -1,10 +1,12 @@
 import { onScopeDispose, ref, watch, type Ref } from "vue";
 import { api } from "../api/client";
-import type { MonitorRow, ServerEvent } from "../api/types";
+import type { MonitorAdmission, MonitorRow, ServerEvent } from "../api/types";
 
 /** Load only while visible. Ignore replies from a closed tab or a previous login. */
 export function useMonitor(enabled: Readonly<Ref<boolean>>) {
   const rows = ref<MonitorRow[]>([]);
+  const admission = ref<MonitorAdmission | null>();
+  let admissionRequest: AbortController | undefined;
   const loading = ref(false);
   const error = ref("");
   const stopping = ref<string[]>([]);
@@ -19,6 +21,8 @@ export function useMonitor(enabled: Readonly<Ref<boolean>>) {
     generation += 1;
     controller?.abort();
     controller = undefined;
+    admissionRequest?.abort();
+    admission.value = undefined;
     clearInterval(timer);
     clearTimeout(debounce);
     timer = debounce = undefined;
@@ -28,6 +32,19 @@ export function useMonitor(enabled: Readonly<Ref<boolean>>) {
     error.value = "";
     loading.value = false;
     stopping.value = [];
+  }
+
+  // A slow or unavailable summary must not delay the session list or Stop.
+  async function loadAdmission(): Promise<void> {
+    admissionRequest?.abort();
+    const request = new AbortController();
+    admissionRequest = request;
+    try {
+      const snapshot = await api.monitorAdmission(request.signal);
+      if (!request.signal.aborted) admission.value = snapshot;
+    } catch {
+      if (!request.signal.aborted) admission.value = undefined;
+    }
   }
 
   function refresh(): Promise<void> {
@@ -44,6 +61,7 @@ export function useMonitor(enabled: Readonly<Ref<boolean>>) {
       try {
         do {
           dirty = false;
+          void loadAdmission();
           const result = await api.monitor(requestController.signal);
           if (token !== generation || !enabled.value) return;
           if (!dirty) {
@@ -96,5 +114,5 @@ export function useMonitor(enabled: Readonly<Ref<boolean>>) {
     }
   }, { immediate: true });
   onScopeDispose(reset);
-  return { rows, loading, error, stopping, refresh, onEvent, stop };
+  return { rows, admission, loading, error, stopping, refresh, onEvent, stop };
 }

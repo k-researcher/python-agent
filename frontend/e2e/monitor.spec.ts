@@ -6,6 +6,13 @@ test("global activity shows steps, elapsed time, Stop and cross-project navigati
   await openApp(page, info);
   let hits = 0;
   let stopped = false;
+  await page.route("**/api/monitor/admission", route => route.fulfill({ json: {
+    global_limit: 4, active: 4, queued: 2,
+    profiles: {
+      ["long-profile-".repeat(6)]: { limit: 5, effective_limit: 4, active: 3, queued: 2 },
+      second: { limit: 2, effective_limit: 2, active: 1, queued: 0 },
+    },
+  } }));
   const row: MonitorRow = { session_id: "s1", parent_id: null, project_id: "p1", project: "Demo project",
     title: "Проверка проекта и длинного заголовка без обрезанных действий ".repeat(3),
     status: "running", model: "default", mode: "dev", action_kind: "tool", action_text: "read_file",
@@ -36,6 +43,18 @@ test("global activity shows steps, elapsed time, Stop and cross-project navigati
   expect(hits).toBe(0);
   const tab = page.locator('[data-tab="monitor"]');
   await tab.click();
+  const capacity = page.locator(".monitor-admission");
+  await expect(capacity.locator("summary")).toContainText("Занято 4 из 4 мест · в очереди 2");
+  await capacity.locator("summary").click();
+  await expect(capacity.getByRole("table")).toContainText("3 из 4");
+  await expect(capacity).toContainText("Лимит профиля 5");
+  const headings = await capacity.getByRole("columnheader").evaluateAll(cells =>
+    cells.map(cell => {
+      const range = document.createRange();
+      range.selectNodeContents(cell);
+      return range.getClientRects().length;
+    }));
+  expect(headings).toEqual([1, 1, 1]);
   const tabGeometry = await page.locator('.right-panel__tabs').evaluate(element => ({
     width: element.clientWidth, content: element.scrollWidth,
   }));

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 import signal
@@ -21,6 +22,7 @@ from agent.tools.base import RiskLevel, Tool, ToolContext, ToolError
 from agent.trusted_commands import trusted_local_command, trusted_program_path
 
 MAX_TEXT_BYTES = 1_000_000
+READ_FILE_PAGE_BYTES = 30_000
 MAX_COMMAND_OUTPUT = 100_000
 # Without a shell these tokens reach the program as plain arguments; reject them instead.
 SHELL_OPERATOR_TOKENS = frozenset({"&&", "||", ";", "|", "&", ">", ">>", "<", "2>", "2>&1"})
@@ -97,9 +99,30 @@ class ListDirTool(Tool):
         return {"path": str(path.relative_to(context.project_root)), "entries": entries[:1000]}
 
 
+def _json_text_bytes(text: str) -> int:
+    """Cost inside a JSON string in the tool message, excluding both quotes."""
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+
+
+def _line_fragment(line: str, budget: int) -> str:
+    """Largest prefix that fits after JSON escaping, cut only between code points."""
+    low, high = 0, min(len(line), budget)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _json_text_bytes(line[:mid]) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return line[:low]
+
+
 class ReadFileTool(Tool):
     name = "read_file"
-    description = "Read an UTF-8 text file inside the selected project."
+    description = (
+        "Read a bounded UTF-8 page. To continue, reuse path and max_lines with both "
+        "fields from next. Join partial_line fragments of the same line without a "
+        "newline. Never use a fragment as a complete line for editing."
+    )
     risk_level = RiskLevel.read_only
     parallel_safe = True
     input_schema = {
@@ -107,6 +130,11 @@ class ReadFileTool(Tool):
         "properties": {
             "path": {"type": "string"},
             "start_line": {"type": "integer", "minimum": 1, "default": 1},
+            "start_char": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based Unicode offset in the masked line from next.",
+            },
             "max_lines": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 500},
         },
         "required": ["path"],
@@ -126,14 +154,47 @@ class ReadFileTool(Tool):
         lines = redact_project_text(content).splitlines()
         start = max(1, int(arguments.get("start_line", 1)))
         count = min(2000, max(1, int(arguments.get("max_lines", 500))))
-        selected = lines[start - 1 : start - 1 + count]
-        return {
-            "path": str(path.relative_to(context.project_root)),
+        offset = int(arguments.get("start_char", 0))
+        if offset and (offset < 0 or start > len(lines) or offset >= len(lines[start - 1])):
+            raise ToolError("Invalid start_char for this line. Read the line again from 0.")
+
+        relative = str(path.relative_to(context.project_root))
+        # Reserve space for the result envelope, line numbers, cursor and runtime notice.
+        remaining = READ_FILE_PAGE_BYTES - _json_text_bytes(relative) - 1024
+        if remaining < 6:
+            raise ToolError("Path too long for a read_file page")
+        selected: list[str] = []
+        next_char = 0
+        # A fragment always travels alone, including the final tail of a long line.
+        if offset:
+            count = 1
+        for line in lines[start - 1 : start - 1 + count]:
+            line = line[offset:]
+            if selected:
+                remaining -= 2  # JSON escapes each joining newline as \n.
+            size = len(line) if len(line) > remaining else _json_text_bytes(line)
+            if size > remaining:
+                if not selected:
+                    fragment = _line_fragment(line, remaining)
+                    selected.append(fragment)
+                    next_char = offset + len(fragment)
+                break
+            selected.append(line)
+            remaining -= size
+
+        end = start + len(selected) - 1
+        page: dict[str, Any] = {
+            "path": relative,
             "start_line": start,
-            "end_line": start + len(selected) - 1,
+            "end_line": end,
             "total_lines": len(lines),
             "content": "\n".join(selected),
         }
+        if offset or next_char:
+            page.update(partial_line=True, start_char=offset)
+        if next_char or end < len(lines):
+            page["next"] = {"start_line": end if next_char else end + 1, "start_char": next_char}
+        return page
 
 
 class SearchFilesTool(Tool):
@@ -243,9 +304,26 @@ class GlobTool(Tool):
         return {"paths": matches[:limit], "truncated": len(matches) > limit}
 
 
+def _read_file_cursor(prefix: str, following: str) -> dict[str, int]:
+    """Locate the first unseen text in read_file's splitlines() coordinates."""
+    lines = prefix.splitlines(keepends=True)
+    if not lines:
+        return {"start_line": 1, "start_char": 0}
+    # After a separator (including a split CRLF), or just before the separator
+    # of a complete line, read_file must start at the next line, not past EOL.
+    if lines[-1][-1].splitlines() == [""] or following.splitlines() == [""]:
+        return {"start_line": len(lines) + 1, "start_char": 0}
+    return {"start_line": len(lines), "start_char": len(lines[-1])}
+
+
 class ReadManyTool(Tool):
     name = "read_many"
-    description = "Read several UTF-8 text files inside the selected project."
+    description = (
+        "Read a bounded UTF-8 preview in input order. If next_index is present, "
+        "call read_many on paths[next_index:] with the same per-file limit. "
+        "For truncated files, call read_file with paths[i] and the cursor in "
+        "read_file[str(i)]. Indices start at zero in each request."
+    )
     risk_level = RiskLevel.read_only
     parallel_safe = True
     input_schema = {
@@ -278,23 +356,63 @@ class ReadManyTool(Tool):
         guard = PathGuard(project_root)
         fs = _safe_fs(project_root)
         files: list[dict[str, Any]] = []
-        for value in paths:
-            relative = value
+        cursors: dict[str, dict[str, int]] = {}
+        # Leave room for the outer JSON, next_index and an optional runtime notice.
+        remaining = READ_FILE_PAGE_BYTES - 1024
+        cursor_bytes = 64  # Two-digit index and two offsets bounded by MAX_TEXT_BYTES.
+        for index, value in enumerate(paths):
+            if remaining < 1024:
+                break
+            content = None
             try:
                 # The file layer validates the raw path first: platform name forms and
                 # link entries are refused before anything resolves the path. PathGuard
                 # afterwards only normalizes the display name of a validated path.
-                content = redact_project_text(fs.read_text(value, max_bytes=MAX_TEXT_BYTES))
+                raw = fs.read_text(value, max_bytes=MAX_TEXT_BYTES, single_link=True)
                 path = guard.resolve(value)
-                relative = str(path.relative_to(project_root))
+                row: dict[str, Any] = {
+                    "path": redact_project_text(str(path.relative_to(project_root))),
+                    "content": "",
+                    "truncated": False,
+                }
+                content = redact_project_text(raw)
             except (ToolError, OSError, RuntimeError, ValueError) as exc:
-                files.append({"path": relative, "error": str(exc)})
-                continue
-            truncated = len(content.encode("utf-8")) > max_bytes
-            if truncated:
-                content = _truncate_utf8(content, max_bytes)
-            files.append({"path": relative, "content": content, "truncated": truncated})
-        return {"files": files}
+                row = {"path": redact_project_text(value), "error": redact_project_text(str(exc))}
+
+            # Count the escaped path/error, row separator and possible read_file cursor.
+            try:
+                overhead = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
+            except UnicodeEncodeError:
+                files.append({"path": "[omitted]", "error": "Invalid UTF-8 path"})
+                break
+            room = remaining - overhead - cursor_bytes
+            if room < 6:
+                if files:
+                    break
+                # Never return an empty page pointing back at the same oversized entry.
+                files.append({"path": "[omitted]", "error": "Path or error exceeds page size"})
+                break
+            remaining -= overhead
+            if content is not None:
+                preview = _truncate_utf8(content, min(max_bytes, room))
+                size = _json_text_bytes(preview)
+                if size > room:
+                    preview = _line_fragment(preview, room)
+                    size = _json_text_bytes(preview)
+                row["content"] = preview
+                remaining -= size
+                if len(preview) < len(content):
+                    row["truncated"] = True
+                    cursors[str(index)] = _read_file_cursor(preview, content[len(preview)])
+                    remaining -= cursor_bytes
+            files.append(row)
+
+        page: dict[str, Any] = {"files": files}
+        if cursors:
+            page["read_file"] = cursors
+        if len(files) < len(paths):
+            page["next_index"] = len(files)
+        return page
 
 
 def _reviewed_text(fs: ProjectFS, context: ToolContext, path: str) -> str:

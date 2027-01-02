@@ -276,6 +276,13 @@ export interface MonitorProgress {
   reason: "repeated_error" | "repeated_result" | "no_progress" | "invalid_tool_call" | "failed_check" | null;
 }
 
+export interface MonitorAdmission {
+  global_limit: number;
+  active: number;
+  queued: number;
+  profiles: Record<string, { limit: number; effective_limit: number; active: number; queued: number }>;
+}
+
 export interface MonitorRow {
   session_id: string;
   parent_id: string | null;

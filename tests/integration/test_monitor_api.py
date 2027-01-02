@@ -14,6 +14,76 @@ from agent.tool_progress import observe
 from tests.integration.helpers import authed_client
 
 
+def test_admission_counts_permits_without_exposing_private_data(tmp_path, monkeypatch):
+    from agent.api import settings, supervisor
+    from agent.config import LLMProfileSettings
+    from agent.main import app
+    from agent.run_admission import RunAdmission
+
+    url = "/api/monitor/admission"
+    with TestClient(app) as client:
+        assert client.get(url).status_code == 401
+
+    profiles = {
+        name: LLMProfileSettings(base_url="https://private.invalid", model="private-model")
+        for name in ("first", "second")
+    }
+    monkeypatch.setattr(settings, "llm_profiles", profiles)
+    monkeypatch.setattr(settings, "default_llm_profile", "first")
+    pool = RunAdmission(4, {"second": 2, "private-override": 1})
+    monkeypatch.setattr(supervisor, "_admission", pool)
+
+    async def use(profile, entered, release):
+        async with pool.run(profile, tmp_path, child=True, writer=False):
+            entered.set()
+            await release.wait()
+
+    async def barrier(event):
+        await asyncio.wait_for(event.wait(), 3)
+
+    async def wait_queue(count):
+        async with asyncio.timeout(3):
+            while pool.snapshot(profiles).queued != count:
+                await asyncio.sleep(0)
+
+    with authed_client() as client:
+        release = asyncio.Event()
+        tasks = []
+        try:
+            for profile in ("first", "first", "second", None, "first"):
+                entered = asyncio.Event()
+                tasks.append(client.portal.start_task_soon(use, profile, entered, release))
+                if len(tasks) < 5:
+                    client.portal.call(barrier, entered)
+            client.portal.call(wait_queue, 1)
+            response = client.get(url)
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {
+                "global_limit": 4,
+                "active": 4,
+                "queued": 1,
+                "profiles": {
+                    "first": {"limit": 5, "effective_limit": 4, "active": 2, "queued": 1},
+                    "second": {"limit": 2, "effective_limit": 2, "active": 1, "queued": 0},
+                },
+            }
+            assert not entered.is_set()
+            tasks.pop().cancel()
+            client.portal.call(wait_queue, 0)
+            assert client.get(url).json()["active"] == 4
+        finally:
+            client.portal.call(release.set)
+            for task in tasks:
+                task.result(timeout=3)
+        assert not entered.is_set()
+        idle = client.get(url).json()
+        assert idle["active"] == idle["queued"] == 0
+        assert all(p["active"] == p["queued"] == 0 for p in idle["profiles"].values())
+        monkeypatch.setattr(settings, "execution_mode", "redis")
+        remote = client.get(url)
+        assert remote.status_code == 200 and remote.json() is None
+
+
 def _session(client: TestClient, project_id: str, title: str) -> str:
     response = client.post(
         "/api/sessions",

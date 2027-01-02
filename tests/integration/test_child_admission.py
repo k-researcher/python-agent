@@ -117,8 +117,19 @@ def test_real_background_fanout_five_on_each_profile_then_sixth(tmp_path, monkey
             assert len(children) == 11
             assert all(row["budget"]["max_steps"] == 4 for row in children)
             assert sum(row["status"] == "pending" for row in children) == 1
+            snapshot = client.get("/api/monitor/admission").json()
+            assert snapshot["global_limit"] == snapshot["active"] == 10
+            assert snapshot["queued"] == 1
+            for name, queued in [("deepseek", 1), ("qwen4", 0)]:
+                assert snapshot["profiles"][name] == {
+                    "limit": 5,
+                    "effective_limit": 5,
+                    "active": 5,
+                    "queued": queued,
+                }
             client.portal.call(first.set)
             assert client.portal.call(next_entry) == ("deepseek", {"deepseek": 5, "qwen4": 5})
+            assert client.get("/api/monitor/admission").json()["queued"] == 0
         finally:
             client.portal.call(release.set)
             client.portal.call(first.set)
@@ -136,6 +147,9 @@ def test_nested_wait_returns_all_permits_at_cap_one(tmp_path, monkeypatch):
         async def chat(self, messages, tools, **kwargs):
             prompt = next(m["content"] for m in messages if m["role"] == "user")
             order.append(prompt)
+            snapshot = supervisor._admission.snapshot(["lead"])
+            assert snapshot.active == snapshot.profiles["lead"].active == 1
+            assert snapshot.queued == 0
             if messages[-1]["role"] == "tool":
                 assert json.loads(messages[-1]["content"])["output"]["status"] == "completed"
             elif prompt != "leaf":
@@ -314,3 +328,182 @@ async def test_approved_waited_child_needs_no_second_redis_consumer(tmp_path):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             await worker.shutdown()
+
+
+def test_saturated_profiles_recover_in_eligible_order(tmp_path, monkeypatch):
+    """Drive admission via HTTP. Only model replies and the inference clock are synthetic."""
+    import time
+
+    from agent import runtime
+    from agent.inference_guard import CURRENT_GUARD, GuardContext
+    from agent.llm import LLMError
+    from tests.unit.test_inference_guard_deadline import Clock
+
+    entered = asyncio.Queue()
+    drain = asyncio.Event()
+    request_edit = asyncio.Event()
+    fail = asyncio.Event()
+    expire = asyncio.Event()
+    cancelled = set()
+
+    class Provider:
+        endpoint = "https://model.invalid/v1/chat/completions"
+
+        def __init__(self, profile):
+            self.profile = profile
+
+        async def chat(self, messages, tools, **kwargs):
+            prompt = next(m["content"] for m in messages if m["role"] == "user")
+            if messages[-1]["role"] == "tool":
+                if prompt == "parent":
+                    assert json.loads(messages[-1]["content"])["output"]["status"] == "completed"
+                return LLMResponse("done", [], "stop", 2, 1)
+            if prompt == "launch":
+                # Background readers leave room at the root semaphore for queued requests.
+                calls = [
+                    _call(
+                        i,
+                        "run_agent",
+                        {
+                            "mode": "ask",
+                            "wait": False,
+                            "prompt": f"d{i}",
+                            "llm_profile": "deepseek",
+                        },
+                    )
+                    for i in range(4)
+                ]
+                return LLMResponse(None, calls, "tool_calls", 2, 1)
+            if prompt == "parent":
+                call = _call(1, "run_agent", {"mode": "dev", "wait": True, "prompt": "child"})
+                return LLMResponse(None, [call], "tool_calls", 2, 1)
+
+            entered.put_nowait((self.profile, prompt))
+            try:
+                if prompt == "child":
+                    await request_edit.wait()
+                    call = _call(1, "write_file", {"path": "result", "content": "approved"})
+                    return LLMResponse(None, [call], "tool_calls", 2, 1)
+                if prompt == "failure":
+                    await fail.wait()
+                    raise LLMError("synthetic failure")
+                if prompt == "timeout":
+                    await expire.wait()
+                    guard = CURRENT_GUARD.get()
+                    guard.clock.advance(guard.deadline)
+                await drain.wait()
+            except asyncio.CancelledError:
+                cancelled.add(prompt)
+                raise
+            return LLMResponse("done", [], "stop", 2, 1)
+
+    async def next_entry():
+        return await asyncio.wait_for(entered.get(), 6)
+
+    def start(pid, profile, prompt, mode="ask"):
+        response = client.post(
+            "/api/sessions",
+            json={
+                "project_id": pid,
+                "prompt": prompt,
+                "mode": mode,
+                "llm_profile": profile,
+            },
+        )
+        response.raise_for_status()
+        return response.json()["id"]
+
+    def expect_queue(deep, qwen, *, active_each=5):
+        deadline = time.monotonic() + 6
+        while True:
+            stats = client.get("/api/monitor/admission").json()
+            assert stats["global_limit"] == 10
+            if stats["active"] == 2 * active_each and stats["queued"] == deep + qwen:
+                for name, queued in (("deepseek", deep), ("qwen4", qwen)):
+                    row = stats["profiles"][name]
+                    assert row["effective_limit"] == 5
+                    assert (row["active"], row["queued"]) == (active_each, queued)
+                return
+            assert time.monotonic() < deadline, stats
+            time.sleep(0.01)
+
+    limits = {"deepseek": 5, "qwen4": 5}
+    monkeypatch.setattr(settings, "profile_parallel_limits", limits)
+    monkeypatch.setattr(
+        runtime, "GuardContext", lambda m, **kw: GuardContext(m, clock=Clock(), **kw)
+    )
+    configure(monkeypatch, 10, {p: Provider(p) for p in ["lead", *limits]})
+    readers, writer = tmp_path / "readers", tmp_path / "writer"
+    readers.mkdir()
+    writer.mkdir()
+    with authed_client() as client:
+        try:
+            lead = spawn(client, readers)
+            wait_for_status(client, lead, "completed", timeout=6)
+            children = client.get(f"/api/sessions/{lead}/children").json()
+            pid = children[0]["project_id"]
+            roots = [start(pid, "qwen4", f"q{i}") for i in range(5)]
+            assert {client.portal.call(next_entry) for _ in range(9)} == {
+                *(("deepseek", f"d{i}") for i in range(4)),
+                *(("qwen4", f"q{i}") for i in range(5)),
+            }
+            project_id, rules = project(client, writer)
+            client.put(
+                rules, json={"enabled": True, "child": "allow", "edit": "ask"}
+            ).raise_for_status()
+            parent = start(project_id, "deepseek", "parent", mode="dev")
+            assert client.portal.call(next_entry) == ("deepseek", "child")
+            (child_row,) = client.get(f"/api/sessions/{parent}/children").json()
+            child = child_row["id"]
+            expect_queue(0, 0)
+
+            # Establish arrival order at admission, independent of SQLite scheduling.
+            failed = start(pid, "deepseek", "failure")
+            expect_queue(1, 0)
+            timed = start(pid, "deepseek", "timeout")
+            expect_queue(2, 0)
+            replacement = start(pid, "qwen4", "replacement")
+            expect_queue(2, 1)
+            client.post(f"/api/sessions/{roots[0]}/stop").raise_for_status()
+            assert client.portal.call(next_entry) == ("qwen4", "replacement")
+            wait_for_status(client, roots[0], "stopped")
+            expect_queue(2, 0)
+
+            client.portal.call(request_edit.set)
+            assert client.portal.call(next_entry) == ("deepseek", "failure")
+            wait_for_status(client, child, "awaiting_confirmation")
+            expect_queue(1, 0)
+            assert client.get(f"/api/sessions/{parent}").json()["status"] == "running"
+            assert not (writer / "result").exists()
+            (approval,) = client.get(f"/api/sessions/{child}/approvals").json()
+            assert approval["tool_name"] == "write_file"
+            client.post(
+                f"/api/approvals/{approval['id']}", json={"decision": "approve"}
+            ).raise_for_status()
+            expect_queue(2, 0)
+            client.portal.call(fail.set)
+            assert client.portal.call(next_entry) == ("deepseek", "timeout")
+            wait_for_status(client, failed, "error")
+            assert client.get(f"/api/sessions/{failed}").json()["error"] == "synthetic failure"
+            expect_queue(1, 0)
+            assert not (writer / "result").exists()
+
+            client.portal.call(expire.set)
+            wait_for_status(client, timed, "error", timeout=6)
+            assert (
+                client.get(f"/api/sessions/{timed}").json()["error_code"] == "llm_inference_timeout"
+            )
+            wait_for_status(client, child, "completed", timeout=6)
+            wait_for_status(client, parent, "completed", timeout=6)
+            resumed = client.get(f"/api/sessions/{child}").json()
+            assert resumed["run_generation"] == child_row["run_generation"]
+            assert (writer / "result").read_text() == "approved"
+            assert cancelled == {"q0", "timeout"}
+        finally:
+            for event in (drain, request_edit, fail, expire):
+                client.portal.call(event.set)
+        for sid in [*roots[1:], replacement, *(row["id"] for row in children)]:
+            wait_for_status(client, sid, "completed", timeout=8)
+        expect_queue(0, 0, active_each=0)
+        assert entered.empty()
+        assert not list(readers.iterdir())

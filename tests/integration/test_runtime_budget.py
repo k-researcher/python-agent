@@ -402,8 +402,6 @@ def test_regular_completion_without_limits_is_unchanged(tmp_path: Path) -> None:
 def test_resumed_approved_tool_is_refused_after_the_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent import api
-
     replies = [
         LLMResponse(None, [_write_call("out.txt")], "tool_calls", 10, 5),
         LLMResponse("done", [], "stop", 10, 5),
@@ -415,7 +413,10 @@ def test_resumed_approved_tool_is_refused_after_the_deadline(
         wait_for(client, session_id, "awaiting_confirmation")
         approval = client.get(f"/api/sessions/{session_id}/approvals").json()[0]
 
-        async def expire_run() -> None:
+        # Let the real approval succeed, then expire the run before dispatch.
+        original_start = supervisor.start
+
+        async def resume_after_deadline(*args: Any, **kwargs: Any) -> bool:
             async with session_factory() as db:
                 row = await db.get(Session, session_id)
                 assert row is not None
@@ -423,14 +424,9 @@ def test_resumed_approved_tool_is_refused_after_the_deadline(
                 state["started_at"] = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
                 row.budget_state = state
                 await db.commit()
+            return await original_start(*args, **kwargs)
 
-        asyncio.run(expire_run())
-
-        # Only the runtime check stands between the approval and the tool body here.
-        async def not_blocked(*_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        monkeypatch.setattr(api, "_session_blocked", not_blocked)
+        monkeypatch.setattr(supervisor, "start", resume_after_deadline)
         resolved = client.post(f"/api/approvals/{approval['id']}", json={"decision": "approve"})
         assert resolved.status_code == 200, resolved.text
         wait_for(client, session_id, "stopped")
