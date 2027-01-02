@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 import signal
@@ -21,6 +22,7 @@ from agent.tools.base import RiskLevel, Tool, ToolContext, ToolError
 from agent.trusted_commands import trusted_local_command, trusted_program_path
 
 MAX_TEXT_BYTES = 1_000_000
+READ_FILE_PAGE_BYTES = 30_000
 MAX_COMMAND_OUTPUT = 100_000
 # Without a shell these tokens reach the program as plain arguments; reject them instead.
 SHELL_OPERATOR_TOKENS = frozenset({"&&", "||", ";", "|", "&", ">", ">>", "<", "2>", "2>&1"})
@@ -97,9 +99,30 @@ class ListDirTool(Tool):
         return {"path": str(path.relative_to(context.project_root)), "entries": entries[:1000]}
 
 
+def _json_text_bytes(text: str) -> int:
+    """Cost inside a JSON string in the tool message, excluding both quotes."""
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+
+
+def _line_fragment(line: str, budget: int) -> str:
+    """Largest prefix that fits after JSON escaping, cut only between code points."""
+    low, high = 0, min(len(line), budget)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _json_text_bytes(line[:mid]) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return line[:low]
+
+
 class ReadFileTool(Tool):
     name = "read_file"
-    description = "Read an UTF-8 text file inside the selected project."
+    description = (
+        "Read a bounded UTF-8 page. To continue, reuse path and max_lines with both "
+        "fields from next. Join partial_line fragments of the same line without a "
+        "newline. Never use a fragment as a complete line for editing."
+    )
     risk_level = RiskLevel.read_only
     parallel_safe = True
     input_schema = {
@@ -107,6 +130,11 @@ class ReadFileTool(Tool):
         "properties": {
             "path": {"type": "string"},
             "start_line": {"type": "integer", "minimum": 1, "default": 1},
+            "start_char": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based Unicode offset in the masked line from next.",
+            },
             "max_lines": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 500},
         },
         "required": ["path"],
@@ -126,14 +154,47 @@ class ReadFileTool(Tool):
         lines = redact_project_text(content).splitlines()
         start = max(1, int(arguments.get("start_line", 1)))
         count = min(2000, max(1, int(arguments.get("max_lines", 500))))
-        selected = lines[start - 1 : start - 1 + count]
-        return {
-            "path": str(path.relative_to(context.project_root)),
+        offset = int(arguments.get("start_char", 0))
+        if offset and (offset < 0 or start > len(lines) or offset >= len(lines[start - 1])):
+            raise ToolError("Invalid start_char for this line. Read the line again from 0.")
+
+        relative = str(path.relative_to(context.project_root))
+        # Reserve space for the result envelope, line numbers, cursor and runtime notice.
+        remaining = READ_FILE_PAGE_BYTES - _json_text_bytes(relative) - 1024
+        if remaining < 6:
+            raise ToolError("Path too long for a read_file page")
+        selected: list[str] = []
+        next_char = 0
+        # A fragment always travels alone, including the final tail of a long line.
+        if offset:
+            count = 1
+        for line in lines[start - 1 : start - 1 + count]:
+            line = line[offset:]
+            if selected:
+                remaining -= 2  # JSON escapes each joining newline as \n.
+            size = len(line) if len(line) > remaining else _json_text_bytes(line)
+            if size > remaining:
+                if not selected:
+                    fragment = _line_fragment(line, remaining)
+                    selected.append(fragment)
+                    next_char = offset + len(fragment)
+                break
+            selected.append(line)
+            remaining -= size
+
+        end = start + len(selected) - 1
+        page: dict[str, Any] = {
+            "path": relative,
             "start_line": start,
-            "end_line": start + len(selected) - 1,
+            "end_line": end,
             "total_lines": len(lines),
             "content": "\n".join(selected),
         }
+        if offset or next_char:
+            page.update(partial_line=True, start_char=offset)
+        if next_char or end < len(lines):
+            page["next"] = {"start_line": end if next_char else end + 1, "start_char": next_char}
+        return page
 
 
 class SearchFilesTool(Tool):
