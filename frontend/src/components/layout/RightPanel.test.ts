@@ -103,6 +103,19 @@ it.each([["assistant", "отвечает"], ["user", "ждёт модель"], [
     expect(wrapper.find(".monitor-stop").exists()).toBe(false);
   },
 );
+it("distinguishes the shared limit from profile limits and unknown worker counts", async () => {
+  const wrapper = mountPanel({ monitorAdmission: {
+    global_limit: 4, active: 4, queued: 1,
+    profiles: { first: { limit: 5, effective_limit: 4, active: 3, queued: 1 } },
+  } });
+  await wrapper.get('[data-tab="monitor"]').trigger("click");
+  expect(wrapper.get(".monitor-admission summary").text()).toContain("Занято 4 из 4 мест · в очереди 1");
+  expect(wrapper.get(".monitor-admission tbody").text()).toContain("3 из 4");
+  expect(wrapper.text()).toContain("Для 5 + 5 нужно минимум 10 мест");
+  await wrapper.setProps({ monitorAdmission: null });
+  expect(wrapper.find(".monitor-admission").exists()).toBe(false);
+  expect(wrapper.text()).toContain("загрузка распределённых исполнителей неизвестна");
+});
 it("shows loading, empty and error states and emits retry", async () => {
   const wrapper = mountPanel({ monitorLoading: true });
   await wrapper.get('[data-tab="monitor"]').trigger("click");

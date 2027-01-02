@@ -13,6 +13,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
 )
@@ -50,6 +51,7 @@ from agent.models import (
     ToolCall,
 )
 from agent.reasoning import validate_effort
+from agent.run_admission import AdmissionSnapshot
 from agent.runtime import TERMINAL_STATUSES, AgentSupervisor
 from agent.schemas import (
     ApprovalDecision,
@@ -321,6 +323,15 @@ async def list_sessions(
     )
     sessions = list((await db.execute(query)).scalars())
     return [await _session_read(db, session) for session in sessions]
+
+
+@router.get("/monitor/admission")
+async def monitor_admission(
+    response: Response, db: AsyncSession = Depends(get_db)
+) -> AdmissionSnapshot | None:
+    """Local execution permits and queue by profile. Distributed totals are unknown (null)."""
+    response.headers["Cache-Control"] = "no-store"
+    return await supervisor.admission_snapshot(db)
 
 
 @router.get("/monitor", response_model=list[MonitorRowRead])

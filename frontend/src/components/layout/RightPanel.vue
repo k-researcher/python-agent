@@ -5,7 +5,7 @@
 import { computed, nextTick, ref } from "vue";
 import { Bot, ClipboardList, Puzzle, Activity, ChevronRight } from "lucide-vue-next";
 import type { ContextStats } from "./types";
-import type { MonitorProgress, MonitorRow } from "../../api/types";
+import type { MonitorAdmission, MonitorProgress, MonitorRow } from "../../api/types";
 import { formatLocalTime } from "../../time";
 import { auditStatusLabel, sessionStatusLabel, statusTone } from "./status";
 
@@ -16,6 +16,7 @@ const props = withDefaults(
     audit: { id: number; operation: string; destination: string; status: string; created_at: string }[];
     tools: { name: string; enabled: boolean }[];
     monitorRows?: MonitorRow[];
+    monitorAdmission?: MonitorAdmission | null;
     monitorLoading?: boolean;
     monitorError?: string;
     monitorStopping?: string[];
@@ -231,6 +232,26 @@ function onTabKeydown(event: KeyboardEvent, tabId: TabId): void {
       aria-labelledby="tab-monitor" class="right-panel__panel" data-panel="monitor"
       :aria-busy="monitorLoading">
       <p class="muted monitor-help">Все проекты · активные агенты и завершённые за 30 минут</p>
+      <details v-if="monitorAdmission" class="monitor-admission">
+        <summary>Занято {{ monitorAdmission.active }} из {{ monitorAdmission.global_limit }} мест · в очереди {{ monitorAdmission.queued }}</summary>
+        <table aria-label="Места по профилям">
+          <thead><tr><th>Профиль</th><th>Занято</th><th>Очередь</th></tr></thead>
+          <tbody>
+            <tr v-for="(profile, id) in monitorAdmission.profiles" :key="id">
+              <th scope="row">{{ id }}
+                <small v-if="profile.limit > profile.effective_limit" class="muted">Лимит профиля {{ profile.limit }}</small>
+              </th>
+              <td>{{ profile.active }} из {{ profile.effective_limit }}</td>
+              <td>{{ profile.queued }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <span class="muted">Показана очередь одного процесса. Все профили и работающие родители делят общий лимит.
+          <template v-if="monitorAdmission.global_limit < 10">Для 5 + 5 нужно минимум 10 мест.</template>
+        </span>
+      </details>
+      <p v-else-if="monitorAdmission === null" class="muted monitor-help">Общая загрузка распределённых исполнителей неизвестна.</p>
+      <p v-else-if="!monitorLoading" class="muted monitor-help">Сводка мест недоступна.</p>
       <p v-if="monitorError" class="monitor-error" role="alert">
         {{ monitorError }}
         <button type="button" @click="emit('refreshMonitor')">Повторить</button>
@@ -456,6 +477,13 @@ function onTabKeydown(event: KeyboardEvent, tabId: TabId): void {
 }
 
 .monitor-help { font-size: 12px; margin: 0 0 12px; }
+.monitor-admission { margin: 0 0 12px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.monitor-admission summary { cursor: pointer; font-weight: 600; }
+.monitor-admission table { width: 100%; margin: 6px 0; border-collapse: collapse; text-align: right; }
+.monitor-admission th:first-child { text-align: left; }
+.monitor-admission th, .monitor-admission td { padding: 4px 0; border-bottom: 1px solid var(--border); }
+.monitor-admission th:not(:first-child), .monitor-admission td { width: 1%; white-space: nowrap; padding-left: 10px; }
+.monitor-admission small { display: block; font-size: 11px; font-weight: 400; }
 .monitor-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .monitor-row { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
 .monitor-open { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; width: 100%; padding: 10px; text-align: left; border: 0; background: var(--surface); color: var(--text); cursor: pointer; }

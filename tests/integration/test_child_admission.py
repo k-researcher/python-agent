@@ -117,8 +117,19 @@ def test_real_background_fanout_five_on_each_profile_then_sixth(tmp_path, monkey
             assert len(children) == 11
             assert all(row["budget"]["max_steps"] == 4 for row in children)
             assert sum(row["status"] == "pending" for row in children) == 1
+            snapshot = client.get("/api/monitor/admission").json()
+            assert snapshot["global_limit"] == snapshot["active"] == 10
+            assert snapshot["queued"] == 1
+            for name, queued in [("deepseek", 1), ("qwen4", 0)]:
+                assert snapshot["profiles"][name] == {
+                    "limit": 5,
+                    "effective_limit": 5,
+                    "active": 5,
+                    "queued": queued,
+                }
             client.portal.call(first.set)
             assert client.portal.call(next_entry) == ("deepseek", {"deepseek": 5, "qwen4": 5})
+            assert client.get("/api/monitor/admission").json()["queued"] == 0
         finally:
             client.portal.call(release.set)
             client.portal.call(first.set)
@@ -136,6 +147,9 @@ def test_nested_wait_returns_all_permits_at_cap_one(tmp_path, monkeypatch):
         async def chat(self, messages, tools, **kwargs):
             prompt = next(m["content"] for m in messages if m["role"] == "user")
             order.append(prompt)
+            snapshot = supervisor._admission.snapshot(["lead"])
+            assert snapshot.active == snapshot.profiles["lead"].active == 1
+            assert snapshot.queued == 0
             if messages[-1]["role"] == "tool":
                 assert json.loads(messages[-1]["content"])["output"]["status"] == "completed"
             elif prompt != "leaf":

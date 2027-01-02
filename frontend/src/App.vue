@@ -522,6 +522,7 @@ onBeforeUnmount(() => {
         :audit="auditEntries"
         :tools="toolEntries"
         :monitor-rows="monitor.rows.value"
+        :monitor-admission="monitor.admission.value"
         :monitor-loading="monitor.loading.value"
         :monitor-error="monitor.error.value"
         :monitor-stopping="monitor.stopping.value"

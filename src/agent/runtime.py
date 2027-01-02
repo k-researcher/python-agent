@@ -73,7 +73,7 @@ from agent.modes import ROLE_PROFILES
 from agent.queue import RedisTaskQueue
 from agent.reasoning import EFFORT_ORDER, ReasoningDecision, decide, lower_effort
 from agent.response_validation import arguments_object
-from agent.run_admission import RunAdmission
+from agent.run_admission import AdmissionSnapshot, RunAdmission
 from agent.run_finish import finish_run
 from agent.sandbox import policy_from_settings
 from agent.security import restricted_files
@@ -476,6 +476,13 @@ class AgentSupervisor:
                 logger.exception("Pending reconciliation will be retried")
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._reconcile_signal.wait(), RECONCILE_SECONDS)
+
+    async def admission_snapshot(self, db: AsyncSession) -> AdmissionSnapshot | None:
+        """The Redis API process does not own the workers' execution permits."""
+        if self.task_queue is not None or self.settings.execution_mode != "embedded":
+            return None
+        models = await effective_registry(db, self.settings)
+        return self._admission.snapshot(models.models)
 
     async def infrastructure_status(self) -> dict[str, Any]:
         if self.task_queue is None:
