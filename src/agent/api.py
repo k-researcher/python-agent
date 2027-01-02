@@ -1015,13 +1015,7 @@ async def resolve_approval(
         rules = await current_policy(db, session)
         if rules.enabled:
             await owner(db, request, session.project_id)
-    reason = (
-        None
-        if session.engine_profile is not None
-        else await _session_blocked(db, session, new_run=False)
-    )
-    if reason is not None:
-        raise HTTPException(409, f"The session budget is exhausted: {reason}")
+    # Approval budget checks run under the session lock with the decision.
     try:
         session_id = await supervisor.resolve_approval(
             approval_id,

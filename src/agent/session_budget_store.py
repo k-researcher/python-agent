@@ -131,6 +131,14 @@ def resolve_budget_limits(settings: Settings, budget: SessionBudgetRequest) -> B
     )
 
 
+def run_started_at(session: Session) -> datetime | None:
+    """Read the current generation's clock without reading the usage ledger."""
+    state = session.budget_state or {}
+    if state.get("run_generation") != session.run_generation:
+        return None
+    return _aware_utc(state.get("started_at"))
+
+
 async def load_budget_usage(db: AsyncSession, session: Session, now: datetime) -> BudgetUsage:
     """Return the durable usage: steps and start time come from the snapshot, token
     and cost from the ledger. A state left by an older run generation (or no state)
@@ -148,7 +156,7 @@ async def load_budget_usage(db: AsyncSession, session: Session, now: datetime) -
         known_cost=summary.known_cost,
         has_unknown_tokens=summary.has_unknown_tokens,
         has_unknown_cost=summary.has_unknown_cost,
-        started_at=(_aware_utc(state.get("started_at")) if same_run else now),
+        started_at=(run_started_at(session) if same_run else now),
     )
 
 
